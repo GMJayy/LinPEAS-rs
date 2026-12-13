@@ -15,16 +15,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
       - name: Build glibc and musl in Debian bullseye
+        env:
+          CARGO_TARGET_DIR: /src/target-dist
         run: |
           docker run --rm \
             -v "$PWD":/src \
             -w /src \
+            -e CARGO_TARGET_DIR \
             rust:bullseye \
             bash -euc '
               git config --global --add safe.directory /src
               rustup target add x86_64-unknown-linux-musl
-              cargo test --release --locked
               cargo build --release --locked --target x86_64-unknown-linux-gnu
               cargo build --release --locked --target x86_64-unknown-linux-musl
             '
@@ -32,8 +41,8 @@ jobs:
       - name: Package artifacts
         run: |
           mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/linpeas-rs dist/linpeas-rs-linux-amd64-glibc
-          cp target/x86_64-unknown-linux-musl/release/linpeas-rs dist/linpeas-rs-linux-amd64-musl
+          cp target-dist/x86_64-unknown-linux-gnu/release/linpeas-rs dist/linpeas-rs-linux-amd64-glibc
+          cp target-dist/x86_64-unknown-linux-musl/release/linpeas-rs dist/linpeas-rs-linux-amd64-musl
           chmod +x dist/linpeas-rs-linux-amd64-glibc dist/linpeas-rs-linux-amd64-musl
           (cd dist && sha256sum linpeas-rs-linux-amd64-glibc linpeas-rs-linux-amd64-musl > SHA256SUMS)
           ls -l dist
