@@ -78,8 +78,17 @@ impl DefensesModule {
                     res.push("AppArmor: installed".to_string());
                 }
             }
+        } else if Path::new("/sys/module/apparmor").exists() {
+            let enabled = utils::read_small(Path::new("/sys/module/apparmor/parameters/enabled"), 16)
+                .map(|s| s.trim().eq_ignore_ascii_case("Y"))
+                .unwrap_or(false);
+            if enabled {
+                res.push("AppArmor: kernel module enabled (securityfs not mounted or unreadable)".to_string());
+            } else {
+                res.push("AppArmor: kernel module present, status unverified (securityfs unavailable)".to_string());
+            }
         } else {
-            res.push("no SELinux and no AppArmor — process-level MAC absent".to_string());
+            res.push("no SELinux and no AppArmor - process-level MAC absent".to_string());
             res.raise(Severity::Low);
         }
         res

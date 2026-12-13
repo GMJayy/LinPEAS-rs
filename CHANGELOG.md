@@ -5,6 +5,34 @@ All notable changes to LinPEAS-rs are documented here. Format follows
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
 
+## [1.0.1] - 2026-12-13
+
+### Fixed
+- `core/utils.rs` (`decode_vfs_caps`): fixed Linux kernel `struct vfs_cap_data`
+  v2/v3 word layout (`data[0].permitted`, `data[0].inheritable`,
+  `data[1].permitted`, `data[1].inheritable`) so high capabilities (bit >= 32
+  such as `CAP_SYSLOG` and `CAP_BPF`) are decoded accurately without
+  cross-contaminating `inheritable` bits
+- `modules/containers.rs`: unified container detection across
+  `check_runtime_context` and `check_privileged_capabilities` so host
+  overlayfs mounts no longer produce contradictory reports
+- `modules/defenses.rs`: added `/sys/module/apparmor` fallback when
+  `/sys/kernel/security/apparmor` is unavailable to unprivileged users
+- `modules/files.rs`: hardened `walk_parallel` against poisoned mutexes and
+  worker thread panics, and woke waiting workers when multiple directories are
+  enqueued
+- `main.rs`: excluded `[SKIP]` checks from summary severity totals and
+  implemented severity-mapped process exit codes (0 Info/clean through 4
+  Critical) matching the documented contract
+- `README.md`: aligned CLI usage examples (`--json > out.json`, removed
+  non-existent `--verbose`) and CVE scope notes with actual binary behavior
+
+### Added
+- `core/gtfobins.rs`: added high-signal package manager and admin GTFOBins
+  (`apt`, `apt-get`, `dpkg`, `rpm`, `yum`, `dnf`, `git`, `systemctl`,
+  `journalctl`, `nano`, `rsync`, `socat`, `openssl`, `pip`, `pip3`, `mysql`,
+  `psql`, `sqlite3`, `chroot`, `capsh`, `unshare`)
+
 ## [1.0.0] - 2026-12-13
 
 First stable release. All P0/P1/P2 precision blockers from four triage

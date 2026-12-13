@@ -444,18 +444,22 @@ pub fn decode_vfs_caps(buf: &[u8], n: usize) -> Option<(u64, u64)> {
             u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
         }
     };
-    // Layout (linux/capability.h): magic_etc u32, then `data[2]` —
-    //   v1 (12 B): permitted u32 @4, inheritable u32 @8;
-    //   v2 (20 B): permitted = lower@4 | upper@8<<32, inheritable = lower@12 | upper@16<<32;
-    //   v3 (24 B): same as v2 + `rootid` u32 @20 (the LAST word — namespaced
-    //     caps; irrelevant for the auditor).
-    // Revision constants are 0x0100_0000 … 0x0300_0000; bit 0 of magic_etc
+    // Layout (include/uapi/linux/capability.h):
+    //   struct vfs_cap_data {
+    //       __le32 magic_etc;
+    //       struct { __le32 permitted; __le32 inheritable; } data[2];
+    //   };
+    //   v1 (12 B): data[0].permitted @4, data[0].inheritable @8;
+    //   v2 (20 B): permitted = data[0].permitted@4 | data[1].permitted@12 << 32,
+    //              inheritable = data[0].inheritable@8 | data[1].inheritable@16 << 32;
+    //   v3 (24 B): same as v2 + `rootid` u32 @20 (namespaced caps).
+    // Revision constants are 0x0100_0000 .. 0x0300_0000; bit 0 of magic_etc
     // is VFS_CAP_FLAGS_EFFECTIVE and is masked off.
     match (n, word(0) & !1) {
         (12, 0x0100_0000) => Some((word(4) as u64, word(8) as u64)),
         (20, 0x0200_0000) | (24, 0x0300_0000) => Some((
-            word(4) as u64 | (word(8) as u64) << 32,
-            word(12) as u64 | (word(16) as u64) << 32,
+            word(4) as u64 | (word(12) as u64) << 32,
+            word(8) as u64 | (word(16) as u64) << 32,
         )),
         _ => None,
     }
@@ -560,22 +564,37 @@ mod tests {
         v1.extend_from_slice(&le(0b01)); // inheritable
         assert_eq!(decode_vfs_caps(&v1, 12), Some((0b11, 0b01)));
 
-        // v2 with upper words: permitted = 3 | 1<<32, inheritable = 1.
+        // v2 with upper words per struct vfs_cap_data { data[0], data[1] }:
+        // permitted = 3 | (1 << 39) (CAP_BPF in data[1].permitted),
+        // inheritable = (1 << 7) | (1 << 34) (cap_setuid in data[0].inheritable,
+        // cap_syslog in data[1].inheritable).
         let mut v2 = Vec::new();
         v2.extend_from_slice(&le(0x0200_0000 | 1));
-        v2.extend_from_slice(&le(3)); // permitted lower
-        v2.extend_from_slice(&le(1)); // permitted upper
-        v2.extend_from_slice(&le(1)); // inheritable lower
-        v2.extend_from_slice(&le(0)); // inheritable upper
-        assert_eq!(decode_vfs_caps(&v2, 20), Some((3 | (1u64 << 32), 1)));
+        v2.extend_from_slice(&le(3));         // data[0].permitted (bits 0..31)
+        v2.extend_from_slice(&le(1u32 << 7)); // data[0].inheritable (bits 0..31)
+        v2.extend_from_slice(&le(1u32 << 7)); // data[1].permitted (bits 32..63 -> bit 39 = CAP_BPF)
+        v2.extend_from_slice(&le(1u32 << 2)); // data[1].inheritable (bits 32..63 -> bit 34 = CAP_SYSLOG)
+        assert_eq!(
+            decode_vfs_caps(&v2, 20),
+            Some((3 | (1u64 << 39), (1u64 << 7) | (1u64 << 34)))
+        );
 
-        // v3: same data words + rootid as the LAST word (offset 20).
+        // Inheritable-only low bit (cap_setuid+i) must NOT bleed into permitted upper bits.
+        let mut inh_only = Vec::new();
+        inh_only.extend_from_slice(&le(0x0200_0000));
+        inh_only.extend_from_slice(&le(0));         // data[0].permitted
+        inh_only.extend_from_slice(&le(1u32 << 7)); // data[0].inheritable
+        inh_only.extend_from_slice(&le(0));         // data[1].permitted
+        inh_only.extend_from_slice(&le(0));         // data[1].inheritable
+        assert_eq!(decode_vfs_caps(&inh_only, 20), Some((0, 1u64 << 7)));
+
+        // v3: same data[0..2] layout + rootid as the LAST word (offset 20).
         let mut v3 = Vec::new();
         v3.extend_from_slice(&le(0x0300_0000 | 1));
-        v3.extend_from_slice(&le(3)); // permitted lower
-        v3.extend_from_slice(&le(0)); // permitted upper
-        v3.extend_from_slice(&le(1)); // inheritable lower
-        v3.extend_from_slice(&le(0)); // inheritable upper
+        v3.extend_from_slice(&le(3));    // data[0].permitted
+        v3.extend_from_slice(&le(1));    // data[0].inheritable
+        v3.extend_from_slice(&le(0));    // data[1].permitted
+        v3.extend_from_slice(&le(0));    // data[1].inheritable
         v3.extend_from_slice(&le(1000)); // rootid (namespace uid)
         assert_eq!(decode_vfs_caps(&v3, 24), Some((3, 1)));
 

@@ -260,24 +260,15 @@ impl ContainersModule {
     }
 
     /// Privileged-container indicator: CAP_SYS_ADMIN in the effective set
-    /// of the auditor process (parse /proc/self/status — no fork).
+    /// of the auditor process (parse /proc/self/status, no fork).
     fn check_privileged_capabilities(&self) -> AuditResult {
         let mut res = AuditResult::new("Containers", "Privileged container indicators (CapEff)");
-        let mut inside_container = Path::new("/.dockerenv").exists()
-            || Path::new("/run/.containerenv").exists();
+        let inside_container = detect_inside_container();
 
         let mut cap_eff: Option<u64> = None;
         let _ = utils::for_each_line(Path::new("/proc/self/status"), |line| {
             if let Some(value) = line.strip_prefix("CapEff:") {
                 cap_eff = u64::from_str_radix(value.trim(), 16).ok();
-            }
-        });
-
-        // The overlayfs hint from the context check doubles as a container
-        // marker; reuse it cheaply.
-        let _ = utils::for_each_line(Path::new("/proc/self/mountinfo"), |line| {
-            if line.contains(" - overlay ") {
-                inside_container = true;
             }
         });
 
@@ -333,6 +324,25 @@ impl ContainersModule {
         }
         res
     }
+}
+
+/// Shared container runtime detector so `check_runtime_context` and
+/// `check_privileged_capabilities` always agree. Overlayfs mounts alone
+/// (for example Docker/Flatpak/live mounts on a bare host) are not treated
+/// as proof of running inside a container without cgroup or marker files.
+fn detect_inside_container() -> bool {
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        return true;
+    }
+    let mut found_cgroup = false;
+    let _ = utils::for_each_line(Path::new("/proc/1/cgroup"), |line| {
+        for runtime in ["docker", "lxc", "kubepods", "containerd", "podman", "libpod"] {
+            if line.contains(runtime) {
+                found_cgroup = true;
+            }
+        }
+    });
+    found_cgroup
 }
 
 /// Resolve a group name to its gid via /etc/group.

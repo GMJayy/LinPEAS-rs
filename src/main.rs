@@ -17,6 +17,7 @@
 //!   (JSON goes to stdout — redirect it yourself if you need a file).
 
 use std::io::{self, IsTerminal, Write};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -59,7 +60,17 @@ struct Cli {
     no_color: bool,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     let all_modules = registry();
@@ -124,7 +135,29 @@ fn main() -> Result<()> {
     } else {
         print_report(&results, should_color(&cli), elapsed);
     }
-    Ok(())
+    Ok(ExitCode::from(max_severity_exit_code(&results)))
+}
+
+/// Map the highest non-skipped finding severity to process exit code:
+/// 0 = Info/clean, 1 = Low, 2 = Medium, 3 = High, 4 = Critical.
+fn max_severity_exit_code(results: &[AuditResult]) -> u8 {
+    results
+        .iter()
+        .filter(|r| r.skip_reason.is_none())
+        .map(|r| r.severity as u8)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Count non-skipped results per severity bucket.
+fn count_non_skipped_severities(results: &[AuditResult]) -> [usize; Severity::ALL.len()] {
+    let mut counts = [0usize; Severity::ALL.len()];
+    for result in results {
+        if result.skip_reason.is_none() {
+            counts[result.severity as usize] += 1;
+        }
+    }
+    counts
 }
 
 /// Colors default to on for TTYs; `--color` forces, `--no-color`/NO_COLOR win.
@@ -145,10 +178,9 @@ fn print_report(results: &[AuditResult], color: bool, elapsed: Duration) {
         }
     };
 
-    let mut counts = [0usize; Severity::ALL.len()];
+    let counts = count_non_skipped_severities(results);
     let mut last_category = String::new();
     for result in results {
-        counts[result.severity as usize] += 1;
         if result.category != last_category {
             last_category = result.category.clone();
             let _ = writeln!(
@@ -247,5 +279,31 @@ mod tests {
             DECLARED_CHECKS,
             "emitted results must equal the declared check count"
         );
+        let counts = count_non_skipped_severities(&results);
+        let counted: usize = counts.iter().sum();
+        assert_eq!(
+            counted, run,
+            "summary severity counts must exclude skipped checks"
+        );
+    }
+
+    #[test]
+    fn exit_code_tracks_highest_non_skipped_severity() {
+        use linpeas_rs::core::types::SkipReason;
+
+        let mut skipped_high = AuditResult::new("Test", "Skipped");
+        skipped_high.raise(Severity::Critical);
+        skipped_high.skip_reason = Some(SkipReason::NotApplicable {
+            detail: "n/a".to_string(),
+        });
+        assert_eq!(max_severity_exit_code(&[skipped_high.clone()]), 0);
+
+        let mut med = AuditResult::new("Test", "Medium");
+        med.raise(Severity::Medium);
+        assert_eq!(max_severity_exit_code(&[skipped_high.clone(), med.clone()]), 2);
+
+        let mut crit = AuditResult::new("Test", "Critical");
+        crit.raise(Severity::Critical);
+        assert_eq!(max_severity_exit_code(&[med, crit]), 4);
     }
 }

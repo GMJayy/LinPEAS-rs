@@ -465,13 +465,13 @@ fn walk_parallel(root: &Path) -> (Vec<FileHit>, Vec<WwDir>, usize) {
                 let mut hits = Vec::new();
                 loop {
                     let dir = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         while st.queue.is_empty() && st.pending > 0 {
-                            st = cv.wait(st).unwrap();
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         match st.queue.pop_front() {
                             Some(dir) => dir,
-                            None => break, // queue empty and pending 0 — done
+                            None => break, // queue empty and pending 0 - done
                         }
                     };
                     let mut new_dirs = Vec::new();
@@ -495,13 +495,14 @@ fn walk_parallel(root: &Path) -> (Vec<FileHit>, Vec<WwDir>, usize) {
                             }
                         }
                     }
-                    let mut st = state.lock().unwrap();
+                    let added = new_dirs.len();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending -= 1;
-                    st.pending += new_dirs.len();
+                    st.pending += added;
                     st.queue.extend(new_dirs);
-                    if st.queue.is_empty() && st.pending == 0 {
+                    if (st.queue.is_empty() && st.pending == 0) || added > 1 {
                         cv.notify_all();
-                    } else {
+                    } else if added == 1 {
                         cv.notify_one();
                     }
                 }
@@ -514,11 +515,13 @@ fn walk_parallel(root: &Path) -> (Vec<FileHit>, Vec<WwDir>, usize) {
     let mut ww_dirs = Vec::new();
     let mut exec_scanned = 0usize;
     for handle in handles {
-        for hit in handle.join().unwrap() {
-            match hit {
-                WalkHit::File(f) => files.push(f),
-                WalkHit::WorldWritableDir(d) => ww_dirs.push(d),
-                WalkHit::ExecutableScanned => exec_scanned += 1,
+        if let Ok(worker_hits) = handle.join() {
+            for hit in worker_hits {
+                match hit {
+                    WalkHit::File(f) => files.push(f),
+                    WalkHit::WorldWritableDir(d) => ww_dirs.push(d),
+                    WalkHit::ExecutableScanned => exec_scanned += 1,
+                }
             }
         }
     }

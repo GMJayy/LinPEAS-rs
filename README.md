@@ -4,7 +4,7 @@
 [![CI](https://github.com/GMJayy/LinPEAS-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GMJayy/LinPEAS-rs/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-1.74%2B-orange?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-linux%20amd64-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-136-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-137-brightgreen?style=flat-square)
 ![Checks](https://img.shields.io/badge/checks-79-informational?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
@@ -32,8 +32,9 @@ stabil untuk diff baseline.
   proses, jaringan, dan akun sebagai fakta. Alat tidak memberi vonis CVE kernel
   atau paket. Untuk CVE, gunakan linux-exploit-suggester, security tracker
   distro, atau scanner khusus.
-- Satu-satunya deteksi terkait CVE adalah backport sudo dari changelog distro
-  lokal. Hasilnya berupa fakta versi, bukan klaim eksploitabilitas.
+- Deteksi terkait CVE terbatas pada hint versi lokal dengan pengecekan
+  backport dari changelog distro (seperti `sudo` dan paket kritis tertentu
+  seperti `libc6`). Hasilnya berupa fakta versi, bukan klaim eksploitabilitas.
 - Redaksi bersifat best-effort. Periksa file history secara manual sebelum
   membagikan output.
 - Klaim negatif selalu disertai bukti cakupan (`checked N executables`,
@@ -121,10 +122,10 @@ dan build.
 ## Penggunaan
 
 ```sh
-./linpeas-rs                   # audit penuh, output teks berwarna
-./linpeas-rs --json out.json   # tulis laporan JSON
-./linpeas-rs --only files,users
-./linpeas-rs --verbose         # sertakan temuan Info
+./linpeas-rs                     # audit penuh, output teks berwarna
+./linpeas-rs --json > out.json   # tulis laporan JSON ke file via redirect stdout
+./linpeas-rs --only files,users  # jalankan modul tertentu saja
+./linpeas-rs --no-color          # matikan warna ANSI
 ```
 
 Exit code mengikuti severity tertinggi: 0 bersih sampai 4 Critical.
