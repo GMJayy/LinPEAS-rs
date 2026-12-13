@@ -252,12 +252,16 @@ impl SystemModule {
                         res.raise(Severity::High);
                         continue;
                     }
-                    if entry == "." {
-                        res.push(
-                            "PATH contains '.' — current directory takes precedence in lookup"
-                                .to_string(),
-                        );
+                    if !entry.starts_with('/') {
+                        // Covers ".", "./bin", "bin", "../x" — execvp
+                        // resolves every non-absolute entry against the
+                        // current directory, the same risk class as an
+                        // empty element.
+                        res.push(format!(
+                            "relative PATH element '{entry}' at position {index} — resolves against the current directory"
+                        ));
                         res.raise(Severity::High);
+                        continue;
                     }
                     // follow (not lstat): symlinked PATH entries (usrmerge
                     // `/bin -> /usr/bin`) are judged by their target dir.
@@ -297,7 +301,13 @@ impl SystemModule {
         let mut res = AuditResult::new("System", "Credential-like environment variables");
         let mut scanned = 0usize;
 
-        for (name, value) in std::env::vars() {
+        for (name, value) in std::env::vars_os() {
+            // `vars()` panics on any non-UTF-8 entry (documented std
+            // behavior) — a hostile or corrupt environment must not abort
+            // the audit. Non-UTF-8 names/values are skipped instead.
+            let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+                continue;
+            };
             if value.is_empty() {
                 continue;
             }
