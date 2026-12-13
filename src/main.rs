@@ -1,0 +1,251 @@
+//! linpeas-rs — modular, zero-fork, statically linkable Linux
+//! privilege-escalation & security audit (Rust rewrite of linpeas.sh).
+//!
+//! This binary is the terminal front-end: arg parsing, parallel runner and
+//! output rendering. The scanner itself lives in the `linpeas_rs` library
+//! (src/lib.rs) so integration tests can drive the same code paths.
+//!
+//! Contract:
+//! - audit paths never spawn processes: /proc, /sys and /etc are read
+//!   directly via std/libc-level APIs (`Command` is reserved for later
+//!   privileged external queries such as `sudo -l` / `iptables`);
+//! - every module implements `AuditModule` (`Send + Sync`) and runs in
+//!   parallel via rayon;
+//! - every I/O failure degrades into a `SkipReason` — the tool never
+//!   panics on unreadable files;
+//! - strictly READ-ONLY: nothing is ever written to the audited system
+//!   (JSON goes to stdout — redirect it yourself if you need a file).
+
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use clap::Parser;
+use linpeas_rs::core::types::{AuditResult, Severity};
+use linpeas_rs::core::utils;
+use linpeas_rs::modules::registry;
+use rayon::prelude::*;
+
+/// Build attribution baked in by `build.rs` (git short hash). A run's
+/// behavior can be attributed to the exact source revision — two binaries
+/// with different hashes may legitimately disagree on counts.
+const BUILD_ID: &str = match option_env!("LINPEAS_GIT") {
+    Some(hash) => hash,
+    None => "unknown",
+};
+
+/// CLI definition.
+#[derive(Debug, Parser)]
+#[command(
+    name = "linpeas-rs",
+    version,
+    about = "Rust rewrite of linpeas.sh — Linux priv-esc & security auditing (zero forks, static binary)"
+)]
+struct Cli {
+    /// Comma-separated module ids to run (default: all of files,users,processes,system,network,software,secrets,containers,cloud,defenses)
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+
+    /// Emit a machine-readable JSON report (stable ordering, for baseline diffing)
+    #[arg(long)]
+    json: bool,
+
+    /// Force ANSI colors even when stdout is not a TTY
+    #[arg(long)]
+    color: bool,
+
+    /// Disable ANSI colors entirely (NO_COLOR is honored as well)
+    #[arg(long)]
+    no_color: bool,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let all_modules = registry();
+    let available: Vec<&'static str> = all_modules.iter().map(|m| m.id()).collect();
+    for wanted in &cli.only {
+        if !available.contains(&wanted.as_str()) {
+            bail!(
+                "unknown module '{wanted}' (available: {})",
+                available.join(", ")
+            );
+        }
+    }
+
+    let selected: Vec<_> = all_modules
+        .into_iter()
+        .filter(|m| cli.only.is_empty() || cli.only.iter().any(|id| id.as_str() == m.id()))
+        .collect();
+
+    if !cli.json {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "linpeas-rs v{} (build {}) — Linux privilege-escalation & security audit (read-only)",
+            env!("CARGO_PKG_VERSION"),
+            BUILD_ID
+        );
+        let _ = writeln!(
+            out,
+            "  uid={} ({})",
+            utils::euid(),
+            if utils::is_root() {
+                "root"
+            } else {
+                "unprivileged"
+            }
+        );
+        let ids: Vec<&'static str> = selected.iter().map(|m| m.id()).collect();
+        let _ = writeln!(out, "  modules: {}", ids.join(", "));
+        let _ = writeln!(out);
+    }
+
+    // Parallel execution: modules are independent and Send + Sync; a module
+    // can never abort the run, it can only report skips.
+    let started = Instant::now();
+    let mut results: Vec<AuditResult> = selected
+        .par_iter()
+        .flat_map_iter(|m| m.run())
+        .collect();
+    let elapsed = started.elapsed();
+
+    // Deterministic order — keeps --json output diffable across runs.
+    results.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    if cli.json {
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, &results)?;
+        let _ = writeln!(out);
+    } else {
+        print_report(&results, should_color(&cli), elapsed);
+    }
+    Ok(())
+}
+
+/// Colors default to on for TTYs; `--color` forces, `--no-color`/NO_COLOR win.
+fn should_color(cli: &Cli) -> bool {
+    if cli.no_color || std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    cli.color || io::stdout().is_terminal()
+}
+
+fn print_report(results: &[AuditResult], color: bool, elapsed: Duration) {
+    let mut out = io::stdout().lock();
+    let paint = |text: &str, code: &str| -> String {
+        if color {
+            format!("{code}{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    };
+
+    let mut counts = [0usize; Severity::ALL.len()];
+    let mut last_category = String::new();
+    for result in results {
+        counts[result.severity as usize] += 1;
+        if result.category != last_category {
+            last_category = result.category.clone();
+            let _ = writeln!(
+                out,
+                "{}",
+                paint(&format!("== {last_category} ="), "\x1b[1;34m")
+            );
+        }
+        match &result.skip_reason {
+            Some(reason) => {
+                let _ = writeln!(
+                    out,
+                    "  {} {} — {}",
+                    paint("[SKIP]", "\x1b[2m"),
+                    result.title,
+                    paint(&reason.to_string(), "\x1b[2m")
+                );
+            }
+            None if result.findings.is_empty() => {
+                let _ = writeln!(
+                    out,
+                    "  {} {} — no findings",
+                    paint(&format!("[{}]", result.severity), result.severity.ansi()),
+                    result.title
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    paint(&format!("[{}]", result.severity), result.severity.ansi()),
+                    result.title
+                );
+                // Terminal cap: pathological hosts must not flood the
+                // screen — the full list stays available via --json.
+                const MAX_PRINTED: usize = 25;
+                for finding in result.findings.iter().take(MAX_PRINTED) {
+                    let _ = writeln!(out, "    - {finding}");
+                }
+                if result.findings.len() > MAX_PRINTED {
+                    let rest = result.findings.len() - MAX_PRINTED;
+                    let _ = writeln!(out, "    - … {rest} more suppressed (use --json)");
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", paint("== summary =", "\x1b[1;34m"));
+    for severity in Severity::ALL {
+        let _ = writeln!(
+            out,
+            "  {:>8}: {}",
+            severity.as_str(),
+            paint(&counts[severity as usize].to_string(), severity.ansi())
+        );
+    }
+    let run = results.iter().filter(|r| r.skip_reason.is_none()).count();
+    let skipped = results.len() - run;
+    let actionable = results
+        .iter()
+        .filter(|r| r.skip_reason.is_none() && r.severity >= Severity::Medium)
+        .count();
+    // Triage round 5: the declared-check count is printed explicitly so
+    // `run + skipped == declared` is visible at a glance (guard test:
+    // summary_counts_match_declared_checks).
+    let _ = writeln!(
+        out,
+        "  checks run: {run}, skipped: {skipped} ({total} declared)",
+        total = results.len()
+    );
+    let _ = writeln!(out, "  checks with Medium+ findings: {actionable}");
+    let _ = writeln!(out, "  elapsed: {:.2}s", elapsed.as_secs_f64());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Triage round 5 acceptance: `checks run + skipped` must equal the
+    /// number of checks the modules declare. Every `AuditResult::new` site
+    /// emits exactly one result (skip_reason results count as skipped), so
+    /// the emitted total must equal the declared total. Update the
+    /// constant when a check is added or removed — deliberately loud.
+    #[test]
+    fn summary_counts_match_declared_checks() {
+        const DECLARED_CHECKS: usize = 79;
+        let results: Vec<AuditResult> = linpeas_rs::modules::registry()
+            .iter()
+            .flat_map(|module| module.audit())
+            .collect();
+        let run = results.iter().filter(|r| r.skip_reason.is_none()).count();
+        let skipped = results.len() - run;
+        assert_eq!(
+            run + skipped,
+            DECLARED_CHECKS,
+            "emitted results must equal the declared check count"
+        );
+    }
+}

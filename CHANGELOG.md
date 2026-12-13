@@ -1,0 +1,122 @@
+# Changelog
+
+All notable changes to linpeas-rs are documented here. Format follows
+[keep-a-changelog](https://keepachangelog.com/); versions are semver.
+Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
+severity calibration, PATCH bumps fix precision without changing claims.
+
+## [1.0.0] - 2026-12-13
+
+First stable release. All P0/P1/P2 precision blockers from four triage
+rounds are closed; the redaction engine, severity calibration and coverage
+claims are under contract tests.
+
+### Added
+- Integration test suite for redaction (`tests/redaction_integration.rs`,
+  `tests/redaction_unit.rs`, `tests/ppp_secrets.rs`) with fixture-driven
+  contracts: every redaction change must keep them green; the end-to-end
+  test drives the CLI's own history scanner over a fixture home
+- Library facade (`src/lib.rs`) so integration tests drive the exact same
+  code paths as the CLI binary
+- File-capabilities coverage count in the section header
+  (`N binaries with capabilities, M benign whitelisted (checked E executables)`)
+- Named whitelist entries for benign network tools
+  (`/usr/bin/ping, ... benign caps (whitelisted)`) instead of a bare count
+- PPP/credential-file size evidence and severity escalation: unreadable
+  non-empty files surface as `present, N bytes, non-empty (unreadable,
+  contents unverified)` at [Medium]; empty becomes Info; comment-only
+  becomes Info
+- `authorized_keys` three-state coverage line
+  (`N candidate paths checked (names), M exist, K readable, J key(s) found`)
+  plus per-path `present but not readable` evidence
+- SDDM autologin evidence with explicit config path (4-state:
+  enabled / section-only / none / UNVERIFIED)
+- `scripts/verify-1.0.0.sh`: the manual pre-tag checklist as a runnable
+  script; `SHA256SUMS` for release artifacts
+
+### Changed
+- Redaction trims trailing punctuation from credential values, so the
+  reported length matches the actual secret (`PASSWORD : «8 chars masked»`
+  instead of `«89 chars masked»`); leading quote/bracket decorations are
+  trimmed the same way
+- Redaction keeps low-entropy flag-like values visible with an explicit
+  annotation (`no-bannner` becomes `low-entropy value, possibly not a secret`)
+  instead of masking them
+- `PAM configuration anomalies` summarized to 3 lines max (scaffolding
+  counted once; real anomalies stay per-line)
+- Wildcard TCP listeners are [Medium] regardless of port familiarity.
+  Severity is never lowered on an unverified premise; firewall presence is
+  detected zero-fork and only shapes the annotation
+- Release profile uses `opt-level = 3` with fat LTO, one codegen unit,
+  `strip`, and `panic = "abort"` (standard optimized build)
+- Distribution ships a glibc binary and a static musl binary. UPX packing
+  is removed
+- Runtime <2s for 71 checks on the reference host (desktop 3.3s; the
+  absolute number follows host stat() latency, CPU total about 0.6s)
+
+### Fixed
+- Over-mask of `PASSWORD : value` trailing punctuation (89 to 8 chars)
+- `authorized_keys` ambiguous "0 path(s)" message: candidates, existence
+  and readability are now three distinct counted claims
+- `?token=...` query params glued inside a URL now match via the last path
+  segment of the key
+- SDDM check skipped correctly on hosts without any SDDM config
+- File capabilities: `(none)` entries and inheritable-only sets no longer
+  listed; `setcap -r` residue filtered
+
+### Removed
+- Kernel CVE hint table (replaced by raw version facts plus a disclaimer;
+  distro kernels never match upstream ranges, see README "Scope & Limitations")
+
+## [0.2.4] - 2026-12-13
+
+### Added
+- `core/redaction.rs`: targeted masking engine with a 24-case corpus:
+  word-boundary credential keys, safe-key overrides (`Host`, `action`,
+  `max_tokens`), Bearer-skip, query params, URI userinfo
+- `SDDM autologin configuration` check (4-state, file-path evidence)
+- Guard test: emitted results must equal the declared check count
+
+### Changed
+- PAM scaffolding printed once per run, not once per occurrence
+- kdeconnect/wildcard listeners restored to [Medium] (option b)
+
+### Fixed
+- `PASSWORD : ADMIN123` leak (standalone separator tokens)
+- Over-masking of `Host:`, `Content-Type:`, `action=`, `max_tokens:`
+
+## [0.2.3] - 2026-12-13
+
+### Added
+- Parallel directory walk (stat-latency bound; audit ~4.3s on the sandbox
+  VM, CPU about 0.6s)
+- Distro changelog backport detection for CVE hints (flate2, zero network)
+
+### Changed
+- `nullok` reported as `unverifiable` with the verification command when
+  /etc/shadow is unreadable
+- Kernel version CVE hints dropped (distro kernels never match upstream)
+
+### Fixed
+- `/etc/resolv.conf` no longer flagged 0777 (stat the target, not the
+  symlink)
+
+## [0.2.2] - 2026-12-12
+
+### Fixed
+- SUID `chrome-sandbox` and other distro-standard helpers whitelisted
+- File capabilities: `setcap -r` residue filtered, distro-package
+  attribution with negative risk
+- `sudo -l` GTFOBins wildcard analysis; ALL-with-password is not passwordless
+
+## [0.2.1] - 2026-12-12
+
+### Fixed
+- First post-audit precision pass: scoring noise (High/Medium) reduced,
+  reachability gates for SUID/caps/world-writable findings
+
+## [0.2.0] - 2026-12-12
+
+### Added
+- Initial modular rewrite of linpeas.sh: 10 modules, zero-fork contract,
+  JSON output, static musl artifact

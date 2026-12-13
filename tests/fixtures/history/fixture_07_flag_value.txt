@@ -1,0 +1,1 @@
+wpscan --api-token 7xSxRBgy --url https://target --force

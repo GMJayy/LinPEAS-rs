@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build release artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build glibc and musl in Debian bullseye
+        run: |
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            rust:bullseye \
+            bash -euc '
+              git config --global --add safe.directory /src
+              rustup target add x86_64-unknown-linux-musl
+              cargo test --release --locked
+              cargo build --release --locked --target x86_64-unknown-linux-gnu
+              cargo build --release --locked --target x86_64-unknown-linux-musl
+            '
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/linpeas-rs dist/linpeas-rs-linux-amd64-glibc
+          cp target/x86_64-unknown-linux-musl/release/linpeas-rs dist/linpeas-rs-linux-amd64-musl
+          chmod +x dist/linpeas-rs-linux-amd64-glibc dist/linpeas-rs-linux-amd64-musl
+          (cd dist && sha256sum linpeas-rs-linux-amd64-glibc linpeas-rs-linux-amd64-musl > SHA256SUMS)
+          ls -l dist
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
