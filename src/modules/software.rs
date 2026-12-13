@@ -56,16 +56,35 @@ const INTERESTING_TOOLS: &[&str] = &[
     "rizin",
 ];
 
-/// Count `Package:` stanzas of the dpkg status database.
+/// Count installed `Package:` stanzas of the dpkg status database. Stanzas
+/// with `Status: deinstall ok config-files` (removed, not yet purged) are
+/// NOT installed — counting them inflated the total and listed tools whose
+/// binaries are gone (same rule `cve::dpkg_versions_from` applies).
 fn count_dpkg_packages() -> Result<(usize, BTreeSet<String>), crate::core::types::AuditError> {
     let mut count = 0usize;
     let mut names = BTreeSet::new();
+    let mut current: Option<String> = None;
+    let mut installed = false;
+    let commit = |current: &mut Option<String>, installed: bool, count: &mut usize, names: &mut BTreeSet<String>| {
+        if installed {
+            if let Some(name) = current.take() {
+                *count += 1;
+                names.insert(name);
+            }
+        }
+        *current = None;
+    };
     utils::for_each_line(Path::new("/var/lib/dpkg/status"), |line| {
-        if let Some(name) = line.strip_prefix("Package: ") {
-            count += 1;
-            names.insert(name.trim().to_string());
+        if line.trim().is_empty() {
+            commit(&mut current, installed, &mut count, &mut names);
+            installed = false;
+        } else if let Some(name) = line.strip_prefix("Package: ") {
+            current = Some(name.trim().to_string());
+        } else if let Some(status) = line.strip_prefix("Status: ") {
+            installed = status.trim() == "install ok installed";
         }
     })?;
+    commit(&mut current, installed, &mut count, &mut names);
     Ok((count, names))
 }
 
@@ -117,9 +136,11 @@ impl SoftwareModule {
             return res;
         }
 
-        // Arch — /var/lib/pacman/local/<name>-<ver>/ directories.
+        // Arch — /var/lib/pacman/local/<name>-<ver>/ directories. Filter to
+        // directories only: pacman >= 6.0 also stores the `.alpm_db_version`
+        // metadata file here, which is not a package.
         if let Ok(entries) = std::fs::read_dir("/var/lib/pacman/local") {
-            let count = entries.flatten().count();
+            let count = entries.flatten().filter(|e| e.path().is_dir()).count();
             if count > 0 {
                 res.push(format!("{count} packages installed (pacman local database)"));
                 return res;
@@ -209,7 +230,7 @@ impl SoftwareModule {
                 if cve::distro_changelog_mentions_cve(package, hint.id) {
                     // The distro changelog documents the fix — an upstream
                     // range comparison here would be a false positive
-                    // (Ubuntu patched sudo 1.9.15p5 in place).
+                                       // (Ubuntu patched sudo 1.9.15p5 in place).
                     res.push(format!(
                         "{package} ({product}) {version} — {}: {} — distro changelog documents the fix (backported); not treated as a finding",
                         hint.id, hint.note
