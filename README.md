@@ -103,6 +103,14 @@ mengunggahnya ke GitHub Releases:
   `libgcc_s.so.1`.
 - `SHA256SUMS`: checksum kedua artefak.
 
+GitHub tidak menyimpan permission file pada aset rilis, jadi beri izin eksekusi
+setelah mengunduh:
+
+```sh
+chmod +x linpeas-rs-linux-amd64-musl
+./linpeas-rs-linux-amd64-musl
+```
+
 Workflow CI berjalan pada push ke `main` dan pull request untuk menjalankan test
 dan build.
 
