@@ -218,12 +218,26 @@ where
     F: FnMut(&str),
 {
     let file = File::open(path).map_err(|e| AuditError::from_io(path, e))?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        match line {
-            Ok(line) => visit(&line),
+    let mut reader = BufReader::new(file);
+    // Byte-wise lines: `BufRead::lines()` yields Err(InvalidData) on the
+    // first non-UTF-8 byte — common in old shell histories — which used to
+    // abort the scan silently and hide every line after it. Decode each
+    // line lossily instead and keep scanning.
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break, // EOF
+            Ok(_) => {}
             Err(_) => break, // partial read — degrade gracefully
         }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        visit(&String::from_utf8_lossy(&buf));
     }
     Ok(())
 }
@@ -649,6 +663,20 @@ mod tests {
         assert!(!auditor_group_writable(0o660, 1002, &[1001], 1001));
     }
 
+    /// v1.0.2: one invalid UTF-8 byte must not abort the scan — lines
+    /// after it are still visited (lossily decoded). `BufRead::lines()`
+    /// used to stop at the first `Err(InvalidData)`.
+    #[test]
+    fn for_each_line_survives_non_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        std::fs::write(&path, b"export TOKEN=abc\nbad\xff\xfebyte\nexport PASS=xyz\n").unwrap();
+        let mut lines = Vec::new();
+        for_each_line(&path, |line| lines.push(line.to_string())).unwrap();
+        assert_eq!(lines.len(), 3, "all lines visited despite invalid UTF-8: {lines:?}");
+        assert!(lines[2].contains("PASS=xyz"), "{lines:?}");
+    }
+
     #[test]
     fn dpkg_info_lists_map_paths_to_packages() {
         let dir = tempfile::tempdir().unwrap();
@@ -703,7 +731,7 @@ mod tests {
         assert_eq!(entry.home, "/root");
         assert!(parse_passwd_line("# comment").is_none());
         assert!(parse_passwd_line("").is_none());
-        assert!(parse_passwd_line("svc:x:not-a-number:0::/:").is_none());
+        assert!(parse_passwd_line("svc:x:not-a-number:0::/:"),".is_none()");
     }
 
     #[test]

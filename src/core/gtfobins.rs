@@ -33,7 +33,7 @@ pub const GTFOBINS: &[(&str, &str)] = &[
     ("ruby", "`-e 'exec \"/bin/sh\"'` spawns a root shell"),
     ("php", "`-r 'system(\"/bin/sh\");'` spawns a root shell"),
     ("node", "`-e 'require(\"child_process\").spawn(...)'` spawns a root shell"),
-    ("lua", "`os.execute('/bin/sh')` spawns a root shell"),
+    ("lua", "os.execute('/bin/sh') spawns a root shell"),
     ("less", "`!sh` shell escape"),
     ("more", "`!sh` shell escape"),
     ("man", "`!sh` shell escape"),
@@ -46,10 +46,15 @@ pub const GTFOBINS: &[(&str, &str)] = &[
     ("tar", "`--to-command` runs arbitrary commands"),
     ("cpio", "`--to-command` runs arbitrary commands"),
     ("zip", "spawn shell via test-program hooks"),
-    ("unzip", "spawn shell via test-program hooks"),
-    ("gzip", "hook tricks run commands"),
-    ("bzip2", "hook tricks run commands"),
-    ("xz", "hook tricks run commands"),
+    // GTFOBins documents unzip only for SUID-bit PRESERVATION (`unzip -K`
+    // keeps the +s bit of archived files); it has no shell/test-hook
+    // technique — the old hint was copied from the zip entry.
+    ("unzip", "`unzip -K` preserves the SUID bit of archived files"),
+    // gzip/bzip2/xz are FILE-READ primitives on GTFOBins, not command
+    // execution — the hint must not claim shell access.
+    ("gzip", "reads arbitrary files via `gzip -cd` (file read, no shell)"),
+    ("bzip2", "reads arbitrary files via `bzip2 -cd` (file read, no shell)"),
+    ("xz", "reads arbitrary files via `xz -cd` (file read, no shell)"),
     ("cp", "copy/overwrite root-owned files (e.g. /etc/passwd)"),
     ("mv", "move/overwrite root-owned files (e.g. /etc/passwd)"),
     ("dd", "write arbitrary root-owned files"),
