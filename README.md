@@ -6,6 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-linux%20amd64-blue?style=flat-square)
 ![Tests](https://img.shields.io/badge/tests-136-brightgreen?style=flat-square)
 ![Checks](https://img.shields.io/badge/checks-79-informational?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 Audit privilege escalation dan keamanan Linux dalam satu binary Rust. Proyek ini
 mengambil ide linpeas.sh, lalu menulis ulang jalur audit tanpa shell. Alat tidak
@@ -127,4 +128,8 @@ dan build.
 ```
 
 Exit code mengikuti severity tertinggi: 0 bersih sampai 4 Critical.
+
+## Lisensi
+
+Dirilis di bawah lisensi MIT. Lihat [LICENSE](LICENSE).
 

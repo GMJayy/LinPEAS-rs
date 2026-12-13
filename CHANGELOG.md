@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to linpeas-rs are documented here. Format follows
+All notable changes to LinPEAS-rs are documented here. Format follows
 [keep-a-changelog](https://keepachangelog.com/); versions are semver.
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
@@ -33,6 +33,7 @@ claims are under contract tests.
   enabled / section-only / none / UNVERIFIED)
 - `scripts/verify-1.0.0.sh`: the manual pre-tag checklist as a runnable
   script; `SHA256SUMS` for release artifacts
+- MIT license (`LICENSE`)
 
 ### Changed
 - Redaction trims trailing punctuation from credential values, so the

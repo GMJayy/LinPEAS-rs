@@ -1,4 +1,4 @@
-# Build linpeas-rs
+# Build LinPEAS-rs
 
 Target: Linux amd64. Repo menghasilkan dua artefak distribusi, satu dinamis
 (glibc) dan satu statis (musl).
