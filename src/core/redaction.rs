@@ -29,6 +29,7 @@ pub const CRED_KEYS: &[&str] = &[
     "passwd",
     "pwd",
     "pass",
+    "passphrase",
     "secret",
     "token",
     "api_key",
@@ -81,6 +82,12 @@ pub const SAFE_KEYS: &[&str] = &[
     "token_count",
     "password_length",
     "secret_name",
+    // dash variants — normalize_key keeps '-', so `auth-method=basic` must
+    // be exempted exactly like its underscore twin.
+    "auth-method",
+    "token-count",
+    "password-length",
+    "secret-name",
 ];
 
 /// Credential words long enough to be unambiguous as a SUFFIX of a glued
@@ -193,7 +200,17 @@ fn attached_kv_span(
             return None; // `PASSWORD:` — key visible, no value to mask
         }
         let rest = &tok[pos + 1..];
-        let value_len = rest.find('&').unwrap_or(rest.len());
+        // Cut at `&` ONLY inside a URL/query context: in config values and
+        // .env files `&` is a legal password character, and the old
+        // unconditional cut leaked the tail (`DB_PASSWORD=abc&def` printed
+        // `&def` after the mask).
+        let in_url_query =
+            key.contains('?') || key.contains('&') || key.contains(';') || key.contains('/');
+        let value_len = if in_url_query {
+            rest.find('&').unwrap_or(rest.len())
+        } else {
+            rest.len()
+        };
         if value_len == 0 {
             return None; // `?token=&x=1` — empty value
         }
@@ -206,7 +223,12 @@ fn attached_kv_span(
                 vend = vstart + 1 + close + 1;
             }
         }
-        if is_flag_like_value(&line[vstart..vend]) {
+        // The flag-word exemption only applies when the KEY itself is a
+        // CLI flag (`--api-token=no-bannner`). For config keys (`password =
+        // hunter-two`) the same shape is a passphrase-style password and
+        // must be masked — the old unconditional exemption leaked it.
+        let key_is_flag = key.starts_with('-');
+        if key_is_flag && is_flag_like_value(&line[vstart..vend]) {
             let word = line[vstart..vend]
                 .trim_matches(|c: char| c == '"' || c == '\'')
                 .to_string();
@@ -312,19 +334,20 @@ fn is_flag_like_value(tok: &str) -> bool {
             && t.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
 }
 
-/// Mask one candidate value token — unless it is flag-like, in which case
-/// the value stays visible and a note is recorded for the renderer
-/// (`low-entropy value, possibly not a secret`), per the
-/// default-NOT-redact principle.
+/// Mask one candidate value token — unless the KEY is a CLI flag and the
+/// value is flag-like, in which case the value stays visible and a note is
+/// recorded for the renderer (`low-entropy value, possibly not a secret`),
+/// per the default-NOT-redact principle.
 fn maybe_mask_value(
     line: &str,
     toks: &[(usize, &str)],
     j: usize,
+    key_is_flag: bool,
     spans: &mut Vec<(usize, usize)>,
     notes: &mut Vec<String>,
 ) {
     let (_, vtok) = toks[j];
-    if is_flag_like_value(vtok) {
+    if key_is_flag && is_flag_like_value(vtok) {
         let word = vtok.trim_matches(|c: char| c == '"' || c == '\'');
         if !notes.iter().any(|n| n == word) {
             notes.push(word.to_string());
@@ -355,7 +378,7 @@ fn spans_impl(line: &str, include_scrub: bool) -> (Vec<(usize, usize)>, Vec<Stri
         //    `Authorization: Bearer VALUE`, `PASSWORD:`
         if lower.ends_with(':') && key_is_credential(&tok[..tok.len() - 1]) {
             if let Some(j) = value_token_after(&toks, i) {
-                maybe_mask_value(line, &toks, j, &mut spans, &mut notes);
+                maybe_mask_value(line, &toks, j, tok.starts_with('-'), &mut spans, &mut notes);
             }
             continue;
         }
@@ -364,7 +387,14 @@ fn spans_impl(line: &str, include_scrub: bool) -> (Vec<(usize, usize)>, Vec<Stri
         //    `password = secret`
         if (tok == ":" || tok == "=") && i > 0 && key_is_credential(toks[i - 1].1) {
             if let Some(j) = value_token_after(&toks, i) {
-                maybe_mask_value(line, &toks, j, &mut spans, &mut notes);
+                maybe_mask_value(
+                    line,
+                    &toks,
+                    j,
+                    toks[i - 1].1.starts_with('-'),
+                    &mut spans,
+                    &mut notes,
+                );
             }
             continue;
         }
@@ -372,7 +402,7 @@ fn spans_impl(line: &str, include_scrub: bool) -> (Vec<(usize, usize)>, Vec<Stri
         // D) long flag with a credential name: --api-token VALUE
         if lower.starts_with("--") && lower.len() > 2 && key_is_credential(&lower[2..]) {
             if let Some(j) = value_token_after(&toks, i) {
-                maybe_mask_value(line, &toks, j, &mut spans, &mut notes);
+                maybe_mask_value(line, &toks, j, true, &mut spans, &mut notes);
             }
             continue;
         }
@@ -380,7 +410,7 @@ fn spans_impl(line: &str, include_scrub: bool) -> (Vec<(usize, usize)>, Vec<Stri
         // E) bare scheme word: Bearer VALUE
         if lower == "bearer" {
             if let Some(j) = value_token_after(&toks, i) {
-                maybe_mask_value(line, &toks, j, &mut spans, &mut notes);
+                maybe_mask_value(line, &toks, j, false, &mut spans, &mut notes);
             }
             continue;
         }
@@ -495,7 +525,10 @@ pub fn mask_line(line: &str) -> String {
     let mut last = 0usize;
     for (start, end) in spans {
         out.push_str(&line[last..start]);
-        out.push_str(&format!("«{} chars masked»", end - start));
+        out.push_str(&format!(
+            "«{} chars masked»",
+            line[start..end].chars().count()
+        ));
         last = end;
     }
     out.push_str(&line[last.min(line.len())..]);
@@ -625,6 +658,32 @@ mod tests {
         let masked = mask_line("Authorization: Bearer sk-hc-v1-abc123def456");
         assert!(!masked.contains("sk-hc-v1"), "{masked}");
         assert!(masked.contains("«21 chars masked»"), "{masked}");
+    }
+
+    /// v1.0.2 regressions: (a) passphrase-style values for config keys are
+    /// masked even though they are lowercase-dash shaped; (b) `&` inside a
+    /// non-URL value no longer truncates the mask; (c) URL query values
+    /// still stop at `&`.
+    #[test]
+    fn passphrase_and_ampersand_values_are_masked() {
+        let masked = mask_line("password = hunter-two");
+        assert!(!masked.contains("hunter-two"), "leaked: {masked}");
+        assert!(masked.contains("«10 chars masked»"), "{masked}");
+
+        let masked = mask_line("db_password: my-super-secret-pass");
+        assert!(!masked.contains("my-super-secret-pass"), "leaked: {masked}");
+
+        let masked = mask_line("DB_PASSWORD=abc&def");
+        assert!(masked.contains("«7 chars masked»"), "{masked}");
+        assert!(!masked.contains("&def"), "leaked tail: {masked}");
+
+        // Query context still cuts at `&` — only the param value masks.
+        let masked = mask_line("https://host/?token=abc&x=1");
+        assert!(masked.contains("«3 chars masked»&x=1"), "{masked}");
+
+        // Passphrase as a key name is now recognized.
+        let masked = mask_line("PASSPHRASE = hunter2long");
+        assert!(!masked.contains("hunter2long"), "leaked: {masked}");
     }
 
     /// Query params glued inside a URL reach the same rule via the last
