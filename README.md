@@ -1,8 +1,11 @@
-# linpeas-rs
+# LinPEAS-rs
 
-![version](https://img.shields.io/badge/version-1.0.0-stable-blue)
-![checks](https://img.shields.io/badge/checks-79%20declared-informational)
-![tests](https://img.shields.io/badge/tests-136%20green-brightgreen)
+[![Release](https://img.shields.io/github/v/release/GMJayy/LinPEAS-rs?style=flat-square)](https://github.com/GMJayy/LinPEAS-rs/releases)
+[![CI](https://github.com/GMJayy/LinPEAS-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GMJayy/LinPEAS-rs/actions/workflows/ci.yml)
+![Rust](https://img.shields.io/badge/rust-1.74%2B-orange?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-linux%20amd64-blue?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-136-brightgreen?style=flat-square)
+![Checks](https://img.shields.io/badge/checks-79-informational?style=flat-square)
 
 Audit privilege escalation dan keamanan Linux dalam satu binary Rust. Proyek ini
 mengambil ide linpeas.sh, lalu menulis ulang jalur audit tanpa shell. Alat tidak
@@ -12,7 +15,7 @@ mencetak nilai secret.
 Output tersedia sebagai teks berwarna untuk terminal dan JSON dengan urutan
 stabil untuk diff baseline.
 
-## Kontrak
+## Prinsip dasar
 
 - **Zero network**: tidak ada ping, port scan, atau probe metadata cloud.
 - **Read-only**: semua data dibaca dari `/proc`, `/sys`, `/etc`, dan filesystem.
@@ -24,7 +27,7 @@ stabil untuk diff baseline.
 
 ## Cakupan dan batasan
 
-- linpeas-rs adalah pemindai konfigurasi. Alat melaporkan kondisi filesystem,
+- LinPEAS-rs adalah pemindai konfigurasi. Alat melaporkan kondisi filesystem,
   proses, jaringan, dan akun sebagai fakta. Alat tidak memberi vonis CVE kernel
   atau paket. Untuk CVE, gunakan linux-exploit-suggester, security tracker
   distro, atau scanner khusus.
@@ -117,19 +120,11 @@ dan build.
 ## Penggunaan
 
 ```sh
-./linpeas-rs                  # audit penuh, output teks berwarna
-./linpeas-rs --json out.json  # tulis laporan JSON
+./linpeas-rs                   # audit penuh, output teks berwarna
+./linpeas-rs --json out.json   # tulis laporan JSON
 ./linpeas-rs --only files,users
-./linpeas-rs --verbose        # sertakan temuan Info
+./linpeas-rs --verbose         # sertakan temuan Info
 ```
 
 Exit code mengikuti severity tertinggi: 0 bersih sampai 4 Critical.
 
-## Kualitas
-
-- 136 test hijau: 117 unit, 1 guard, 18 integration.
-- Guard test memastikan jumlah check yang dijalankan plus yang di-skip sama
-  dengan 79 check yang dideklarasikan.
-- Zero network, read-only, dan masking token otomatis.
-- Satu dependensi non-inti: `flate2` dengan backend pure Rust untuk membaca
-  changelog distro `.gz` secara lokal.
