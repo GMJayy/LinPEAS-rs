@@ -733,7 +733,7 @@ mod tests {
         assert_eq!(entry.home, "/root");
         assert!(parse_passwd_line("# comment").is_none());
         assert!(parse_passwd_line("").is_none());
-        assert!(parse_passwd_line("svc:x:not-a-number:0::/:"),".is_none()");
+        assert!(parse_passwd_line("svc:x:not-a-number:0::/:").is_none());
     }
 
     #[test]
