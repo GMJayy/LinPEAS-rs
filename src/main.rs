@@ -97,7 +97,7 @@ fn run() -> Result<ExitCode> {
         let mut out = io::stdout().lock();
         let _ = writeln!(
             out,
-            "linpeas-rs v{} (build {}) — Linux privilege-escalation & security audit (read-only)",
+            "LinPEAS-rs v{} (build {}) — Linux privilege-escalation & security audit",
             env!("CARGO_PKG_VERSION"),
             BUILD_ID
         );
@@ -112,7 +112,7 @@ fn run() -> Result<ExitCode> {
             }
         );
         let ids: Vec<&'static str> = selected.iter().map(|m| m.id()).collect();
-        let _ = writeln!(out, "  modules: {}", ids.join(", "));
+        let _ = writeln!(out, "  Modules: {}", ids.join(", "));
         let _ = writeln!(out);
     }
 
