@@ -57,8 +57,11 @@ impl MountTable {
                 options,
             });
         }
-        // Longest mount points first: the first component-wise prefix match
-        // is then the most specific mount for any path.
+        // Later entries in /proc/mounts override earlier stacked mounts on
+        // the same mount point. Reversing before the stable length sort
+        // ensures the active (last) mount wins ties while longest-prefix
+        // matching still picks the most specific mount for any path.
+        entries.reverse();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.mount_point.as_os_str().len()));
         MountTable { entries }
     }
@@ -200,5 +203,13 @@ tmpfs /mnt/usb tmpfs rw,nosuid,noexec 0 0
         let table = MountTable::parse("/dev/x /mnt ext4 rw 0 0\n");
         // /mnt2 is NOT under /mnt.
         assert!(table.mount_for(Path::new("/mnt2/data")).is_none());
+    }
+
+    #[test]
+    fn stacked_mounts_prefer_later_entry() {
+        let stacked = "/dev/sda1 /tmp ext4 rw 0 0\ntmpfs /tmp tmpfs rw,nosuid,noexec 0 0\n";
+        let table = MountTable::parse(stacked);
+        assert!(table.has_flag(Path::new("/tmp/tool"), "nosuid"));
+        assert!(table.has_flag(Path::new("/tmp/tool"), "noexec"));
     }
 }

@@ -322,7 +322,7 @@ impl SoftwareModule {
                             checked += 1;
                             if listed < 10 {
                                 listed += 1;
-                                res.push(format!("{candidate}: {count} entries"));
+                                res.push(format!("{}: {count} entries", base.display()));
                             }
                         }
                     }

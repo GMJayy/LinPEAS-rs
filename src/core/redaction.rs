@@ -273,39 +273,47 @@ fn span_for_value_token(line: &str, toks: &[(usize, &str)], j: usize) -> (usize,
             return trim_value_edges(line, vstart, vstart + vtok.len());
         }
         // Opening quote not closed in this token — extend through the
-        // following tokens until the closing quote.
+        // following tokens until the closing quote (even if trailing
+        // punctuation such as `,` or `;` follows the quote).
         let mut end = vstart + vtok.len();
         for k in (j + 1)..toks.len() {
-            end = toks[k].0 + toks[k].1.len();
-            if toks[k].1.ends_with(q as char) {
+            if let Some(close) = toks[k].1.bytes().position(|c| c == q) {
+                end = toks[k].0 + close + 1;
                 break;
             }
+            end = toks[k].0 + toks[k].1.len();
         }
         return (vstart, end);
     }
     trim_value_edges(line, vstart, vstart + vtok.len())
 }
 
-/// Byte span of the `user:pass` userinfo in a `scheme://user:pass@host`
-/// URL — only when the userinfo contains a separator `:` (a bare username
-/// is not credential material). `None` when the line has none.
-fn uri_credential_span(line: &str) -> Option<(usize, usize)> {
-    let scheme_end = line.find("://")? + 3;
-    if scheme_end >= line.len() {
-        return None;
+/// Byte spans of every `user:pass` userinfo in `scheme://user:pass@host`
+/// URLs on `line` — only when the userinfo contains a separator `:` (a bare
+/// username is not credential material). Handles multiple URLs per line.
+fn uri_credential_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find("://") {
+        let scheme_end = offset + rel + 3;
+        if scheme_end >= line.len() {
+            break;
+        }
+        let rest = &line[scheme_end..];
+        let token_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\''))
+            .unwrap_or(rest.len());
+        let url_part = &rest[..token_end];
+        if let Some(at) = url_part.find('@') {
+            let slash = url_part.find('/').unwrap_or(usize::MAX);
+            let userinfo = &url_part[..at];
+            if at < slash && !userinfo.is_empty() && userinfo.contains(':') {
+                out.push((scheme_end, scheme_end + at));
+            }
+        }
+        offset = scheme_end;
     }
-    let rest = &line[scheme_end..];
-    let at = rest.find('@')?;
-    let userinfo = &rest[..at];
-    if !userinfo.contains(':') || userinfo.is_empty() {
-        return None;
-    }
-    // `@` must appear before any `/` (path) to be a userinfo section.
-    let slash = rest.find('/').unwrap_or(usize::MAX);
-    if at > slash {
-        return None;
-    }
-    Some((scheme_end, scheme_end + at))
+    out
 }
 
 /// Structured spans only (no entropy scrub) — used by the history scanner's
@@ -454,9 +462,7 @@ fn spans_impl(line: &str, include_scrub: bool) -> (Vec<(usize, usize)>, Vec<Stri
     }
 
     // I) URI userinfo fallback: `postgresql://user:pass@db.host/prod`
-    if let Some(span) = uri_credential_span(line) {
-        spans.push(span);
-    }
+    spans.extend(uri_credential_spans(line));
 
     // J) explicit env assignment: `export DB_PASSWORD hunter2long` —
     //    space-separated, so the `export` prefix is required (a bare
@@ -803,9 +809,18 @@ mod tests {
         assert!(masked.contains("«19 chars masked»"), "{masked}");
         assert!(masked.contains("db.host/prod"), "{masked}");
 
-        // JSON value quoted with a space inside — the whole value hides.
-        let masked = mask_line("\"password\": \"two words\"");
+        // JSON value quoted with a space inside — the whole value hides,
+        // without swallowing subsequent JSON fields after a comma.
+        let masked = mask_line("\"password\": \"two words\", \"model\": \"gpt-4\"");
         assert!(!masked.contains("two words"), "{masked}");
+        assert!(masked.contains("\"model\": \"gpt-4\""), "over-masked: {masked}");
+
+        // Second URL on the same line still masks its userinfo.
+        let masked = mask_line(
+            "curl https://public.example.com/ok && psql postgresql://admin:hunter2secret@db.host/prod",
+        );
+        assert!(!masked.contains("hunter2secret"), "leaked second URI: {masked}");
+        assert!(masked.contains("https://public.example.com/ok"), "{masked}");
     }
 
     /// capture_candidate drives the filename FP filter: file names are

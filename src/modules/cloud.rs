@@ -312,6 +312,8 @@ impl CloudModule {
             "/var/lib/rancher/rke2/server/cred/admin.kubeconfig",
             "/etc/rancher/k3s/k3s.yaml",
         ];
+        let euid = utils::euid();
+        let groups = utils::process_groups();
         let mut found = 0usize;
         for candidate in ADMIN_CANDIDATES {
             let path = Path::new(candidate);
@@ -322,8 +324,10 @@ impl CloudModule {
                 continue;
             }
             found += 1;
-            let own = meta.uid() == utils::euid();
-            if utils::is_world_readable(&meta) || own {
+            let mode = meta.permissions().mode();
+            let own_non_root = euid != 0 && meta.uid() == euid && mode & 0o400 != 0;
+            let group_readable = euid != 0 && mode & 0o040 != 0 && groups.contains(&meta.gid());
+            if utils::is_world_readable(&meta) || own_non_root || group_readable {
                 res.push(format!(
                     "{candidate} readable by the auditor ({}, uid {}) — cluster-wide admin credential",
                     utils::mode_string(meta.permissions().mode()),

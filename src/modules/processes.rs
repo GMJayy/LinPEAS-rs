@@ -191,9 +191,13 @@ impl ProcessesModule {
         let Ok(meta) = utils::follow_metadata(path) else {
             return;
         };
+        let mode = meta.permissions().mode();
+        let euid = utils::euid();
+        let groups = utils::process_groups();
         let world_writable = utils::is_world_writable(&meta);
+        let group_writable = utils::auditor_group_writable(mode, meta.gid(), &groups, euid);
         let foreign_owner = meta.uid() != 0;
-        if !world_writable && !foreign_owner {
+        if !world_writable && !group_writable && !foreign_owner {
             return;
         }
         // Name a symlinked cron file's target — judging the target while
@@ -209,6 +213,8 @@ impl ProcessesModule {
         }
         if world_writable {
             score.add(scoring::CRON_WORLD_WRITABLE_BONUS, "world-writable");
+        } else if group_writable {
+            score.add(scoring::CRON_WORLD_WRITABLE_BONUS, "group-writable");
         }
         res.push(format!(
             "{}{} (uid {}, {}) — {}",
@@ -230,7 +236,7 @@ impl ProcessesModule {
         for entry in value.split(':') {
             let mut score = RiskScore::new();
             score.add(scoring::CRON_ROOT_BASE, "root-scheduled");
-            if entry.is_empty() || entry == "." {
+            if entry.is_empty() || !entry.starts_with('/') {
                 score.add(scoring::CRON_PATH_ELEMENT_BONUS, "relative-path-element");
                 res.push(format!(
                     "{file}: relative/empty PATH element '{entry}' in cron environment — {}",
@@ -447,8 +453,10 @@ impl ProcessesModule {
             }
             match fs::read_dir(dir) {
                 Ok(entries) => {
-                    for entry in entries.flatten() {
-                        res.push(format!("user crontab: {}", entry.path().display()));
+                    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    paths.sort();
+                    for path in paths {
+                        res.push(format!("user crontab: {}", path.display()));
                     }
                     if res.findings.is_empty() {
                         res.push("(spool readable but empty)".to_string());
@@ -456,8 +464,13 @@ impl ProcessesModule {
                     return res;
                 }
                 Err(err) => {
-                    // Exists but unreadable — normal as unprivileged user.
-                    res.skip_reason = Some(AuditError::from_io(dir, err).skip_reason());
+                    // Preserve any Critical world-writable finding instead of
+                    // hiding it behind SkipReason.
+                    if res.findings.is_empty() {
+                        res.skip_reason = Some(AuditError::from_io(dir, err).skip_reason());
+                    } else {
+                        res.push(format!("({candidate} contents unreadable: {err})"));
+                    }
                     return res;
                 }
             }
@@ -503,7 +516,11 @@ impl ProcessesModule {
                     return res;
                 }
                 Err(err) => {
-                    res.skip_reason = Some(AuditError::from_io(dir, err).skip_reason());
+                    if res.findings.is_empty() {
+                        res.skip_reason = Some(AuditError::from_io(dir, err).skip_reason());
+                    } else {
+                        res.push(format!("({candidate} contents unreadable: {err})"));
+                    }
                     return res;
                 }
             }
@@ -578,11 +595,16 @@ impl ProcessesModule {
             return res;
         };
 
-        for entry in pids.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            let proc_dir = entry.path();
+        let mut sorted_pids: Vec<(u32, PathBuf)> = pids
+            .flatten()
+            .filter_map(|e| {
+                let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
+                Some((pid, e.path()))
+            })
+            .collect();
+        sorted_pids.sort_by_key(|(pid, _)| *pid);
+
+        for (pid, proc_dir) in sorted_pids {
             let exe_target = match fs::read_link(proc_dir.join("exe")) {
                 Ok(target) => target,
                 Err(_) => continue, // permission denied or exited — normal
@@ -664,11 +686,16 @@ impl ProcessesModule {
             return res;
         };
 
-        for entry in pids.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue; // not a process directory
-            };
-            let proc_dir = entry.path();
+        let mut sorted_pids: Vec<(u32, PathBuf)> = pids
+            .flatten()
+            .filter_map(|e| {
+                let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
+                Some((pid, e.path()))
+            })
+            .collect();
+        sorted_pids.sort_by_key(|(pid, _)| *pid);
+
+        for (pid, proc_dir) in sorted_pids {
             scanned += 1;
 
             let comm = fs::read_to_string(proc_dir.join("comm"))

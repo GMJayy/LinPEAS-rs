@@ -3,7 +3,7 @@
 //! Existence, size and readability are three different claims:
 //! - empty file            → Info, "present but empty"
 //! - comment-only file     → Info, "present, only comments"
-//! - readable, non-empty   → bare path (unchanged v0.2.4 behavior)
+//! - readable, non-empty   → Medium escalation + bare path
 //! - unreadable, non-empty → Medium escalation + byte count from stat()
 
 use linpeas_rs::modules::files::{classify_credential_file, render_credential_file};
@@ -34,10 +34,10 @@ fn fixture_files_show_all_three_states() {
     assert!(!escalate, "{line}");
     assert!(line.contains("present, only comments"), "{line}");
 
-    // readable, non-empty → bare path, exactly the v0.2.4 listing
+    // readable, non-empty → escalates (actual exposed credentials)
     let (line, escalate) =
         render_credential_file(&classify_credential_file(&fixture("entries_secrets")));
-    assert!(!escalate, "{line}");
+    assert!(escalate, "readable non-empty credential file must escalate: {line}");
     assert_eq!(line, fixture("entries_secrets").display().to_string());
 }
 

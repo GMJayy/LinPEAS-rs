@@ -44,10 +44,11 @@ pub fn looks_like_secret(value: &str) -> bool {
 /// `sha-512`, `argon2id-v19`) — settings *about* secrets, not secrets.
 fn is_config_identifier(value: &str) -> bool {
     !value.is_empty()
+        && value.len() <= 24
+        && value.contains('-')
         && value
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-        && value.contains('-')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-' | '/'))
 }
 
 /// Context-aware secret test for a config value under `key_lower`:
@@ -104,5 +105,15 @@ mod tests {
         assert!(!looks_like_secret_value("token", "your_token_here"));
         // Too short to judge.
         assert!(!looks_like_secret_value("password", "hunter2"));
+        // Dash-delimited API keys, UUIDs, and mixed-case passphrases must survive.
+        assert!(looks_like_secret_value(
+            "api_key",
+            "sk-ant-api03-xYz1234567890AbCdEf"
+        ));
+        assert!(looks_like_secret_value(
+            "token",
+            "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+        ));
+        assert!(looks_like_secret_value("password", "My-Secret-Pass-2026"));
     }
 }

@@ -321,15 +321,23 @@ impl NetworkModule {
             if line.is_empty() || line.starts_with('#') {
                 return;
             }
+            let active = line.split('#').next().unwrap_or("").trim();
+            if active.is_empty() {
+                return;
+            }
             entries += 1;
-            for name in line.split_whitespace().skip(1) {
+            for name in active.split_whitespace().skip(1) {
                 *names.entry(name.to_string()).or_insert(0) += 1;
             }
         }) {
             Ok(()) => {
+                // Standard dual-stack Linux /etc/hosts maps `localhost` to
+                // both 127.0.0.1 and ::1 (count == 2) — not an anomaly.
                 let duplicates: Vec<String> = names
                     .into_iter()
-                    .filter(|(_, count)| *count > 1)
+                    .filter(|(name, count)| {
+                        *count > 1 && !(name == "localhost" && *count == 2)
+                    })
                     .map(|(name, count)| format!("{name} (×{count})"))
                     .collect();
                 if !duplicates.is_empty() {

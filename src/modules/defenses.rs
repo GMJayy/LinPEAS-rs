@@ -314,6 +314,7 @@ impl DefensesModule {
             }
         }
         if vulnerable > 0 {
+            flagged_names.sort();
             res.push(format!(
                 "{vulnerable} CPU issue(s) listed as Vulnerable: {} — mitigations absent",
                 flagged_names.join(", ")
@@ -334,6 +335,7 @@ impl DefensesModule {
     fn check_polkit_dirs(&self) -> AuditResult {
         let mut res = AuditResult::new("Defenses", "polkit rule directories");
         let euid = utils::euid();
+        let groups = utils::process_groups();
         let mut checked = 0usize;
         for dir in [
             "/etc/polkit-1/rules.d",
@@ -347,7 +349,8 @@ impl DefensesModule {
             checked += 1;
             let mode = meta.permissions().mode();
             let owner = utils::auditor_owner_writable(mode, meta.uid(), euid);
-            if utils::is_world_writable(&meta) || owner {
+            let group = utils::auditor_group_writable(mode, meta.gid(), &groups, euid);
+            if utils::is_world_writable(&meta) || owner || group {
                 res.push(format!(
                     "{dir} is writable by the auditor ({}) — polkit policy replaceable",
                     utils::mode_string(mode)

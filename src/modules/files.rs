@@ -308,7 +308,7 @@ pub fn render_credential_file(e: &CredFileEvidence) -> (String, bool) {
             false,
         ),
         _ if e.only_comments => (format!("{} — present, only comments", e.path), false),
-        _ => (e.path.clone(), false),
+        _ => (e.path.clone(), true),
     }
 }
 
@@ -611,9 +611,9 @@ impl SuidSgidScanner {
         let mut actionable: Vec<&FileHit> = Vec::new();
         for hit in files {
             if hit.suid || hit.sgid {
-                // Whitelist = standard name AND standard location. A known
-                // distribution name planted in /opt is a finding.
-                if is_known_suid(basename(&hit.path)) && !hit.unusual {
+                // Whitelist = standard name AND standard location AND NOT
+                // world-writable. A world-writable SUID binary is always critical.
+                if is_known_suid(basename(&hit.path)) && !hit.unusual && !hit.world_writable {
                     whitelisted += 1;
                 } else if hit.uid == utils::euid() {
                     self_owned += 1;
@@ -730,6 +730,7 @@ impl SuidSgidScanner {
                         .copied()
                         .all(|bit| p & (1u64 << bit) == 0)
                 }) && KNOWN_CAP_BINARIES.contains(&basename(&f.path))
+                    && !f.unusual
             })
             .map(|f| f.path.display().to_string())
             .collect();
@@ -757,7 +758,7 @@ impl SuidSgidScanner {
             let only_benign = dangerous.is_empty();
             let name = basename(&hit.path);
 
-            if only_benign && KNOWN_CAP_BINARIES.contains(&name) {
+            if only_benign && KNOWN_CAP_BINARIES.contains(&name) && !hit.unusual {
                 standard_tools += 1;
                 // Triage round 6 (P3-B): keep the paths so the whitelist
                 // can be verified, not just counted.
@@ -898,6 +899,14 @@ impl SuidSgidScanner {
                 }
                 continue;
             }
+            let flags = mounts.flags_for(&hit.path);
+            if flags.contains(&"noexec") || flags.contains(&"ro") {
+                // The write bit is inert: noexec cannot run it, ro cannot
+                // write to it through this mount. Check BEFORE raising severity.
+                inert += 1;
+                res.raise(Severity::Info);
+                continue;
+            }
             let group_tag = if reach == Reach::GroupShared {
                 res.raise(Severity::Medium);
                 evidence
@@ -914,14 +923,6 @@ impl SuidSgidScanner {
                 res.raise(Severity::High);
                 String::new()
             };
-            let flags = mounts.flags_for(&hit.path);
-            if mounts.has_flag(&hit.path, "noexec") || flags.contains(&"ro") {
-                // The write bit is inert: noexec cannot run it, ro cannot
-                // write to it through this mount.
-                inert += 1;
-                res.raise(Severity::Info);
-                continue;
-            }
             if listed >= MAX_LISTED {
                 continue;
             }
@@ -1171,6 +1172,7 @@ impl SuidSgidScanner {
         'roots: for root in ROOTS {
             for entry in WalkDir::new(root)
                 .follow_links(false)
+                .sort_by_file_name()
                 .max_depth(2)
                 .into_iter()
                 .filter_map(|e| e.ok())
@@ -1249,6 +1251,7 @@ impl SuidSgidScanner {
         for (root, depth) in &roots {
             for entry in WalkDir::new(root)
                 .follow_links(false)
+                .sort_by_file_name()
                 .max_depth(*depth)
                 .into_iter()
                 .filter_entry(|e| !should_prune(e))
@@ -1350,6 +1353,7 @@ impl SuidSgidScanner {
         for (root, depth) in &roots {
             for entry in WalkDir::new(root)
                 .follow_links(false)
+                .sort_by_file_name()
                 .max_depth(*depth)
                 .into_iter()
                 .filter_entry(|e| !should_prune(e))
@@ -1422,6 +1426,7 @@ impl SuidSgidScanner {
         let now_sys = std::time::SystemTime::now();
         for entry in WalkDir::new("/etc")
             .follow_links(false)
+            .sort_by_file_name()
             .max_depth(2)
             .into_iter()
             .filter_map(|e| e.ok())
@@ -1622,7 +1627,7 @@ mod tests {
         let entries = tmp.path().join("pap-secrets");
         fs::write(&entries, b"# client server secret IP\n\"user\" * \"s3cret\" *\n").unwrap();
         let (line, escalate) = render_credential_file(&classify_credential_file(&entries));
-        assert!(!escalate);
+        assert!(escalate, "readable non-empty credential file must escalate: {line}");
         assert_eq!(line, entries.display().to_string());
 
         let locked = tmp.path().join("chap-secrets");
@@ -1696,8 +1701,12 @@ mod tests {
         // descended (identical to the walkdir semantics).
         std::os::unix::fs::symlink(&ww, root.join("a/wwlink")).unwrap();
 
-        let (pf, pw, pe) = walk_parallel(root);
-        let (sf, sw, se) = walk_serial(root);
+        let (mut pf, mut pw, pe) = walk_parallel(root);
+        let (mut sf, mut sw, se) = walk_serial(root);
+        pf.sort_by(|a, b| a.path.cmp(&b.path));
+        sf.sort_by(|a, b| a.path.cmp(&b.path));
+        pw.sort_by(|a, b| a.path.cmp(&b.path));
+        sw.sort_by(|a, b| a.path.cmp(&b.path));
 
         let ppaths: Vec<_> = pf.iter().map(|f| f.path.clone()).collect();
         let spaths: Vec<_> = sf.iter().map(|f| f.path.clone()).collect();

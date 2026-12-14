@@ -35,6 +35,8 @@ fn read_passwd() -> Result<Vec<PasswdEntry>, AuditError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SudoGrant {
     nopasswd: bool,
+    /// True when the `(runas)` field permits running as root (`root` or `ALL`).
+    runas_root: bool,
     /// The command spec after `(host)` — `ALL`, one path or a comma list.
     pub spec: String,
 }
@@ -62,6 +64,15 @@ const SUDO_TAGS: &[&str] = &[
 pub fn parse_sudo_grant_line(line: &str) -> Option<SudoGrant> {
     let open = line.find('(')?;
     let close = line[open..].find(')')? + open;
+    let runas = line[open + 1..close].trim();
+    let runas_user = runas.split(':').next().unwrap_or(runas).trim();
+    let runas_root = runas_user.is_empty()
+        || runas_user.eq_ignore_ascii_case("root")
+        || runas_user.eq_ignore_ascii_case("all")
+        || runas_user.split(',').any(|u| {
+            let u = u.trim();
+            u.eq_ignore_ascii_case("root") || u.eq_ignore_ascii_case("all")
+        });
     let after = line[close + 1..].trim();
     if after.is_empty() {
         return None;
@@ -90,8 +101,13 @@ pub fn parse_sudo_grant_line(line: &str) -> Option<SudoGrant> {
     if rest.is_empty() {
         return None;
     }
+    // Also detect NOPASSWD: placed on a later comma-separated command.
+    if !nopasswd && rest.to_uppercase().contains("NOPASSWD:") {
+        nopasswd = true;
+    }
     Some(SudoGrant {
         nopasswd,
+        runas_root,
         spec: rest.to_string(),
     })
 }
@@ -211,12 +227,13 @@ fn sddm_config_files() -> Vec<PathBuf> {
         files.push(main.to_path_buf());
     }
     if let Ok(entries) = fs::read_dir(Path::new("/etc/sddm.conf.d")) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                files.push(p);
-            }
-        }
+        let mut dropins: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        dropins.sort();
+        files.extend(dropins);
     }
     files
 }
@@ -252,8 +269,23 @@ pub fn grant_binary(spec: &str) -> &str {
 pub fn grant_binaries(spec: &str) -> Vec<&str> {
     spec.split(',')
         .filter_map(|cmd| {
-            let cmd = cmd.trim();
-            if cmd.is_empty() {
+            let mut cmd = cmd.trim();
+            // Strip any per-command sudo tags (`NOPASSWD:`, `SETENV:`, ...).
+            loop {
+                let upper = cmd.to_uppercase();
+                let mut stripped = false;
+                for tag in SUDO_TAGS {
+                    if upper.starts_with(tag) {
+                        cmd = cmd[tag.len()..].trim_start();
+                        stripped = true;
+                        break;
+                    }
+                }
+                if !stripped {
+                    break;
+                }
+            }
+            if cmd.is_empty() || cmd.starts_with('!') {
                 return None;
             }
             let first = cmd.split_whitespace().next().unwrap_or(cmd);
@@ -426,12 +458,18 @@ impl UsersModule {
         let mut res = AuditResult::new("Users", "sudoers configuration");
         let main = Path::new("/etc/sudoers");
 
+        let euid = utils::euid();
+        let groups = utils::process_groups();
         match utils::follow_metadata(main) {
             Ok(meta) => {
-                if utils::is_world_writable(&meta) {
+                let mode = meta.permissions().mode();
+                if utils::is_world_writable(&meta)
+                    || utils::auditor_owner_writable(mode, meta.uid(), euid)
+                    || utils::auditor_group_writable(mode, meta.gid(), &groups, euid)
+                {
                     res.push(format!(
-                        "/etc/sudoers is world-writable ({}) — any local user can grant itself root",
-                        utils::mode_string(meta.permissions().mode())
+                        "/etc/sudoers is writable by the auditor ({}) — can grant root",
+                        utils::mode_string(mode)
                     ));
                     res.raise(Severity::Critical);
                 }
@@ -481,11 +519,15 @@ impl UsersModule {
                 files.sort();
                 for file in &files {
                     if let Ok(meta) = utils::follow_metadata(file) {
-                        if utils::is_world_writable(&meta) {
+                        let mode = meta.permissions().mode();
+                        if utils::is_world_writable(&meta)
+                            || utils::auditor_owner_writable(mode, meta.uid(), euid)
+                            || utils::auditor_group_writable(mode, meta.gid(), &groups, euid)
+                        {
                             res.push(format!(
-                                "{} is world-writable ({})",
+                                "{} is writable by the auditor ({})",
                                 file.display(),
-                                utils::mode_string(meta.permissions().mode())
+                                utils::mode_string(mode)
                             ));
                             res.raise(Severity::Critical);
                         }
@@ -563,9 +605,12 @@ impl UsersModule {
                 .split(',')
                 .any(|cmd| cmd.trim() == "ALL");
 
-            if is_all && grant.nopasswd {
+            if is_all && grant.nopasswd && grant.runas_root {
                 res.push(format!("passwordless ALL: {line} — full root"));
                 res.raise(Severity::Critical);
+            } else if is_all && grant.nopasswd {
+                res.push(format!("passwordless ALL (non-root runas): {line}"));
+                res.raise(Severity::High);
             } else if is_all {
                 res.push(format!(
                     "ALL grant, password required (cached-timestamp window): {line}"
@@ -712,20 +757,25 @@ impl UsersModule {
         let mut scaffold_files: Vec<(String, usize)> = Vec::new();
         let mut scaffold_total = 0usize;
         if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
+            let mut pam_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            pam_paths.sort();
+            for path in pam_paths {
                 files += 1;
                 // Debian scaffolding: common-auth chains pam_unix -> pam_deny
                 // -> pam_permit, so a pam_permit line in a file that also
-                // carries pam_deny is the stock pattern, not a backdoor.
-                // A pam_permit *without* pam_deny in the same file is the
-                // dangerous shape (always-success stack).
+                // carries an active (uncommented) pam_deny is the stock pattern.
+                // A commented `# pam_deny.so` must never suppress a backdoor.
                 let mut has_pam_deny = false;
                 let _ = utils::for_each_line(&path, |line| {
-                    if line.contains("pam_deny.so") {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with('#')
+                        && trimmed.contains("pam_deny.so")
+                    {
                         has_pam_deny = true;
                     }
                 });

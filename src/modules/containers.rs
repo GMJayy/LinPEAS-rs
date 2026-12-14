@@ -5,6 +5,7 @@
 //! All checks are filesystem/procfs reads — no `docker`/`podman`/`lxc`
 //! forks, no network probes.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -92,21 +93,26 @@ impl ContainersModule {
     /// (docker group membership); otherwise a plain info line.
     fn check_runtime_sockets(&self) -> AuditResult {
         let mut res = AuditResult::new("Containers", "Container runtime unix sockets");
+        let euid = utils::euid();
         let groups = utils::process_groups();
+        let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
         let mut found = 0usize;
 
         for socket in RUNTIME_SOCKETS {
             let path = Path::new(socket);
-            let meta = match utils::symlink_metadata(path) {
+            let meta = match utils::follow_metadata(path) {
                 Ok(meta) => meta,
                 Err(_) => continue,
             };
+            if !seen_inodes.insert((meta.dev(), meta.ino())) {
+                continue; // /var/run -> /run symlink alias of an already-checked socket
+            }
             found += 1;
             let mode = meta.permissions().mode();
-            let group_writable = mode & 0o020 != 0 && groups.contains(&meta.gid());
+            let group_writable = utils::auditor_group_writable(mode, meta.gid(), &groups, euid);
             // Group READ is 0o040 — 0o010 is group execute, which unix
             // sockets never carry (`docker.sock` is 0660/0666).
-            let group_readable = mode & 0o040 != 0 && groups.contains(&meta.gid());
+            let group_readable = euid != 0 && mode & 0o040 != 0 && groups.contains(&meta.gid());
 
             if utils::is_world_writable(&meta) || group_writable {
                 res.push(format!(
@@ -274,15 +280,21 @@ impl ContainersModule {
 
         match cap_eff {
             Some(caps) if caps & (1u64 << 21) != 0 => {
-                res.push(format!(
-                    "CapEff includes CAP_SYS_ADMIN ({caps:016x}) — container escape primitives available{}",
-                    if inside_container {
-                        " (inside a container: privileged-class breakout)"
-                    } else {
-                        ""
-                    }
-                ));
-                res.raise(Severity::High);
+                if inside_container || utils::euid() != 0 {
+                    res.push(format!(
+                        "CapEff includes CAP_SYS_ADMIN ({caps:016x}) — container escape primitives available{}",
+                        if inside_container {
+                            " (inside a container: privileged-class breakout)"
+                        } else {
+                            " (non-root process carrying CAP_SYS_ADMIN)"
+                        }
+                    ));
+                    res.raise(Severity::High);
+                } else {
+                    res.push(format!(
+                        "CapEff includes CAP_SYS_ADMIN ({caps:016x}) — normal for host root outside a container"
+                    ));
+                }
             }
             Some(_) if inside_container => {
                 res.push("inside a container, no CAP_SYS_ADMIN in the effective set".to_string());
@@ -300,11 +312,12 @@ impl ContainersModule {
         let mut res = AuditResult::new("Containers", "LXC/Incus guest configs (/var/lib/lxc)");
         match fs::read_dir("/var/lib/lxc") {
             Ok(entries) => {
-                let guests: Vec<String> = entries
+                let mut guests: Vec<String> = entries
                     .flatten()
                     .filter(|e| e.path().is_dir())
                     .map(|e| e.file_name().to_string_lossy().to_string())
                     .collect();
+                guests.sort();
                 if guests.is_empty() {
                     res.push("/var/lib/lxc readable but empty".to_string());
                 } else {

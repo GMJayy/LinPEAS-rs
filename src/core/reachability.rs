@@ -85,18 +85,8 @@ impl ReachabilityCache {
             return (Reach::Public, None);
         }
 
-        // Bottom-up first: a cached `false`-ish state short-circuits, a
-        // cached `true` state stops the descent. Missing states are
-        // collected and evaluated top-down so every prefix is memoized.
-        for ancestor in ancestors.iter().rev() {
-            if let Some(Some(state)) = self.states.get(ancestor) {
-                if state.others_traverse {
-                    break; // all higher ancestors known good
-                }
-                return private_at(ancestor, state.mode);
-            }
-        }
-
+        // Populate any uncached ancestors once; cached entries require zero
+        // syscalls and are evaluated accurately below (preserving GroupShared).
         for ancestor in &ancestors {
             if !self.states.contains_key(ancestor) {
                 let state = std::fs::metadata(ancestor).ok().map(|meta| {
@@ -114,8 +104,8 @@ impl ReachabilityCache {
             }
         }
 
-        // Verdict over the full chain, top-down. Blocking ancestors are
-        // collected so the GroupShared test can run over all of them.
+        // Verdict over the full chain (deepest ancestor first). Blocking
+        // ancestors are collected so the GroupShared test can run over all of them.
         let mut blocking: ReachEvidence = None;
         let mut group_blocked = false;
         let mut blocking_ancs: Vec<&std::path::Path> = Vec::new();
@@ -177,10 +167,6 @@ impl ReachabilityCache {
     pub fn exposure_class(&mut self, path: &Path) -> (Reach, ReachEvidence) {
         self.classify(path)
     }
-}
-
-fn private_at(ancestor: &Path, mode: u32) -> (Reach, ReachEvidence) {
-    (Reach::Private, Some((ancestor.to_path_buf(), mode)))
 }
 
 /// Render reach evidence for a report line: `(blocked at /home/jayy, mode

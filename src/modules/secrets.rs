@@ -85,7 +85,7 @@ const HISTORY_MARKERS: &[&str] = &[
     "mysqldump -p",
     "authorization:",
     "bearer",
-    "auth= ",
+    "auth=",
 ];
 
 /// Curated /etc files likely to contain database / service passwords.
@@ -157,7 +157,7 @@ fn is_web_config_name(name: &str) -> bool {
     WEB_CONFIG_NAMES.contains(&name.to_lowercase().as_str())
 }
 /// Placeholder values that do NOT count as credentials.
-const CONFIG_PLACEHOLDERS: &[&str] = &["<", "${", "{{", "%s", "changeme?", "your-", "example"];
+const CONFIG_PLACEHOLDERS: &[&str] = &["<", "${", "{{", "%s", "changeme", "your-", "example"];
 
 /// One severity level weaker — used for group-shared exposure.
 fn downgrade(sev: Severity) -> Severity {
@@ -393,14 +393,13 @@ impl SecretsModule {
                 let Ok(meta) = utils::follow_metadata(&path) else {
                     continue; // absent — normal
                 };
-                files_scanned += 1;
                 let owner_tag = if meta.uid() != utils::euid() {
                     " [another user's history]"
                 } else {
                     ""
                 };
                 // zsh history lines carry a ": <ts>:<n>;" prefix.
-                let _ = utils::for_each_line(&path, |line| {
+                if utils::for_each_line(&path, |line| {
                     lines_scanned += 1;
                     if listed >= MAX_LISTED {
                         return;
@@ -428,7 +427,7 @@ impl SecretsModule {
                     let high_confidence = candidate
                         .as_deref()
                         .filter(|value| entropy::looks_like_secret(value))
-                        .map(|value| value.len());
+                        .map(|value| value.chars().count());
                     match high_confidence {
                         Some(n) => {
                             res.push(format!(
@@ -454,7 +453,11 @@ impl SecretsModule {
                         }
                     }
                     listed += 1;
-                });
+                })
+                .is_ok()
+                {
+                    files_scanned += 1;
+                }
             }
         }
 
@@ -614,6 +617,7 @@ impl SecretsModule {
         for root in ROOTS {
             for entry in WalkDir::new(root)
                 .follow_links(false)
+                .sort_by_file_name()
                 .max_depth(5)
                 .into_iter()
                 .filter_entry(|e| {

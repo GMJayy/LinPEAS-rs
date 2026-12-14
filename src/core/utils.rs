@@ -409,6 +409,7 @@ pub const CAP_NAMES: &[&str] = &[
 
 /// Capability bits that are immediately useful for privilege escalation.
 pub const DANGEROUS_CAP_BITS: &[u32] = &[
+    0,  // chown (can take ownership of /etc/shadow or /etc/passwd)
     1,  // dac_override
     2,  // dac_read_search (shocker)
     3,  // fowner
@@ -420,6 +421,7 @@ pub const DANGEROUS_CAP_BITS: &[u32] = &[
     21, // sys_admin
     25, // sys_time
     27, // mknod
+    31, // setfcap (can grant cap_setuid to any binary)
     34, // syslog
     39, // bpf
 ];
