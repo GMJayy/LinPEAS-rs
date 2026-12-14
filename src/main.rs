@@ -158,7 +158,13 @@ fn run() -> Result<ExitCode> {
         serde_json::to_writer_pretty(&mut out, &results)?;
         let _ = writeln!(out);
     } else {
-        print_report(&results, should_color(&cli), elapsed);
+        let color = should_color(&cli);
+        {
+            let mut out = io::stdout().lock();
+            let warning = linpeas_rs::modules::secrets::format_warning_header(&results, color);
+            let _ = writeln!(out, "{warning}");
+        }
+        print_report(&results, color, elapsed);
     }
     Ok(ExitCode::from(max_severity_exit_code(&results)))
 }

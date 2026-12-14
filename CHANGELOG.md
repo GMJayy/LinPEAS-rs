@@ -5,6 +5,19 @@ All notable changes to LinPEAS-rs are documented here. Format follows
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
 
+## [1.1.0] - 2026-12-14
+
+### Changed (BREAKING)
+- **Credential masking removed.** Shell history findings now show raw values instead of `«N chars masked»`. Rationale: primary use case is CTF and penetration testing, where raw credentials are required for immediate copy-paste. `linpeas.sh` (reference implementation) also shows raw output.
+- Output now includes a warning header when credentials are detected: `"⚠ OUTPUT CONTAINS RAW CREDENTIALS — do not share publicly"`.
+- Credential detection and classification logic unchanged (`sensitive_keys::is_credential_key`, `classify_history_line`).
+- `SensitiveFileRead` findings in shell history are reported at `[High]`; `CredentialLeak` remains `[Medium]`.
+- Lines longer than 1000 characters are truncated near 500 characters with `[truncated, N chars total]` unless a credential appears in the last 200 characters.
+
+### Removed
+- `src/core/redaction.rs` — masking functions no longer used.
+- `tests/redaction_unit.rs` and `tests/redaction_integration.rs` — replaced by `tests/no_masking.rs`.
+
 ## [1.0.6] - 2026-12-14
 
 ### Fixed

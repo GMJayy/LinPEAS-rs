@@ -31,7 +31,6 @@ use walkdir::WalkDir;
 
 use crate::core::entropy;
 use crate::core::sensitive_keys;
-use crate::core::redaction::{capture_candidate, mask_line};
 use crate::core::reachability::{render_evidence, Reach, ReachabilityCache};
 use crate::core::types::{AuditModule, AuditResult, Severity};
 use crate::core::utils::{self, PasswdEntry};
@@ -380,13 +379,14 @@ impl SecretsModule {
         let mut res = AuditResult::new("Secrets", "Credential-like lines in shell histories");
         let mut files_scanned = 0usize;
         let mut lines_scanned = 0usize;
-        let mut high = 0usize;
-        let mut low = 0usize;
+        let mut cred_leaks = 0usize;
+        let mut sensitive_reads = 0usize;
         let mut noise = 0usize;
         let mut local_reads = 0usize;
         let mut raw_findings: Vec<(String, Severity)> = Vec::new();
 
-        // Content findings: scan every history file the auditor can READ.
+        // Content findings: scan every readable history file and emit raw values
+        // (CTF / pentest edition — no credential masking).
         for entry in entries.iter().filter(|e| utils::has_login_shell(&e.shell)) {
             for history in HISTORY_FILES {
                 let path = Path::new(&entry.home).join(history);
@@ -417,49 +417,25 @@ impl SecretsModule {
                             return;
                         }
                         HistoryLineKind::SensitiveFileRead => {
-                            let masked = mask_line(line);
+                            let display_line = truncate_history_line(line);
                             raw_findings.push((
-                                format!("{}{owner_tag}: {masked}", path.display()),
-                                Severity::Medium,
+                                format!("{}{owner_tag}: {display_line}", path.display()),
+                                Severity::High,
                             ));
-                            high += 1;
+                            sensitive_reads += 1;
                         }
                         HistoryLineKind::CredentialLeak => {
-                            let candidate =
-                                capture_candidate(line).map(|(s, e)| line[s..e].to_string());
-                            if candidate.as_deref().map_or(false, looks_like_filename) {
+                            let last = line.split_whitespace().next_back().unwrap_or("");
+                            if looks_like_filename(last) || looks_like_filename(line) {
                                 noise += 1;
                                 return;
                             }
-                            let masked = mask_line(line);
-                            let high_confidence = candidate
-                                .as_deref()
-                                .filter(|value| entropy::looks_like_secret(value))
-                                .map(|value| value.chars().count());
-                            match high_confidence {
-                                Some(n) => {
-                                    raw_findings.push((
-                                        format!(
-                                            "{}{owner_tag}: {masked} [value: {n} chars, high-entropy — masked]",
-                                            path.display()
-                                        ),
-                                        Severity::Medium,
-                                    ));
-                                    high += 1;
-                                }
-                                None => {
-                                    let last = line.split_whitespace().next_back().unwrap_or("");
-                                    if looks_like_filename(last) || looks_like_filename(line) {
-                                        noise += 1;
-                                        return;
-                                    }
-                                    raw_findings.push((
-                                        format!("{}{owner_tag}: {masked}", path.display()),
-                                        Severity::Low,
-                                    ));
-                                    low += 1;
-                                }
-                            }
+                            let display_line = truncate_history_line(line);
+                            raw_findings.push((
+                                format!("{}{owner_tag}: {display_line}", path.display()),
+                                Severity::Medium,
+                            ));
+                            cred_leaks += 1;
                         }
                     }
                 })
@@ -470,7 +446,8 @@ impl SecretsModule {
             }
         }
 
-        // Deduplicate identical findings with occurrence count.
+        // Deduplicate identical findings with occurrence count, sorted deterministically
+        // by path + line content.
         let mut sev_map: HashMap<String, Severity> = HashMap::new();
         let mut raw_lines = Vec::with_capacity(raw_findings.len());
         for (line, sev) in raw_findings {
@@ -485,15 +462,11 @@ impl SecretsModule {
             raw_lines.push(line);
         }
         let deduped = dedupe_history(raw_lines);
-        for (line, count) in deduped.iter().take(MAX_LISTED) {
-            if let Some(&sev) = sev_map.get(line) {
+        for (entry_line, count) in deduped.iter().take(MAX_LISTED) {
+            if let Some(&sev) = sev_map.get(entry_line) {
                 res.raise(sev);
             }
-            if *count > 1 {
-                res.push(format!("{line} ({count} occurrences)"));
-            } else {
-                res.push(line.clone());
-            }
+            res.push(format_history_finding(entry_line, *count));
         }
 
         if files_scanned == 0 {
@@ -506,7 +479,7 @@ impl SecretsModule {
         } else {
             res.push(format!(
                 "scanned {files_scanned} history file(s), {lines_scanned} lines: \
-                 {high} high-confidence, {low} contextual matches, \
+                 {cred_leaks} credential leak(s), {sensitive_reads} sensitive file read(s), \
                  {local_reads} local read(s) & {noise} filename-only lines suppressed"
             ));
             if deduped.len() > MAX_LISTED {
@@ -856,6 +829,95 @@ pub fn dedupe_history(lines: Vec<String>) -> Vec<(String, usize)> {
     result
 }
 
+/// Truncate overly long history lines (>1000 chars) at a word boundary near
+/// 500 chars unless a credential appears in the trailing 200 chars.
+pub fn truncate_history_line(line: &str) -> String {
+    let total_chars = line.chars().count();
+    if total_chars <= 1000 {
+        return line.to_string();
+    }
+    let tail_start = line
+        .char_indices()
+        .nth(total_chars.saturating_sub(200))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &line[tail_start..];
+    let tail_lower = tail.to_lowercase();
+    if tail.contains('=')
+        || tail.contains(':')
+        || tail_lower.contains("bearer")
+        || tail_lower.contains("token")
+    {
+        return line.to_string();
+    }
+    let cut_byte = line
+        .char_indices()
+        .nth(500)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
+    let prefix = &line[..cut_byte];
+    let word_cut = prefix
+        .rfind(char::is_whitespace)
+        .filter(|&pos| pos >= 200)
+        .unwrap_or(cut_byte);
+    format!(
+        "{}... [truncated, {total_chars} chars total]",
+        line[..word_cut].trim_end()
+    )
+}
+
+/// Format a history finding line with optional `(N occurrences)` suffix.
+pub fn format_history_finding(line: &str, count: usize) -> String {
+    if count > 1 {
+        format!("{line} ({count} occurrences)")
+    } else {
+        line.to_string()
+    }
+}
+
+/// Count credential/sensitive-file entries emitted by the shell history check.
+pub fn count_history_credentials(results: &[AuditResult]) -> usize {
+    results
+        .iter()
+        .find(|r| r.title == "Credential-like lines in shell histories" && r.skip_reason.is_none())
+        .map(|r| {
+            r.findings
+                .iter()
+                .filter(|f| {
+                    !f.starts_with("no history files")
+                        && !f.starts_with("no credential-like lines")
+                        && !f.starts_with("scanned ")
+                        && !f.starts_with("(stopped listing")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Render the top-of-report warning header indicating whether raw credentials
+/// are present in the output.
+pub fn format_warning_header(results: &[AuditResult], color: bool) -> String {
+    let n = count_history_credentials(results);
+    if n > 0 {
+        let line1 = "  ⚠ OUTPUT CONTAINS RAW CREDENTIALS — do not share publicly";
+        let line2 = format!(
+            "    Found {n} credential entries in shell history (see Secrets section)"
+        );
+        if color {
+            format!("[33m{line1}
+{line2}[0m
+")
+        } else {
+            format!("{line1}
+{line2}
+")
+        }
+    } else {
+        "  (no credential-like entries in shell history — safe to share)
+".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,16 +960,16 @@ mod tests {
     }
 
     #[test]
-    fn high_confidence_requires_entropy_on_the_value() {
-        let line = "wpscan --url https://x --api-token 7xSxRBgyNxOdFtCgGaAiqPw7bG9IUquR9jbgWS1Bn3c";
-        let (s, e) = capture_candidate(line).unwrap();
-        assert!(entropy::looks_like_secret(&line[s..e]));
+    fn truncate_history_line_keeps_short_and_trailing_credentials() {
+        let medium = "a".repeat(800);
+        assert_eq!(truncate_history_line(&medium), medium);
 
-        // Low-entropy value: captured but NOT high-confidence.
-        let line = "mysql -ppassword1234";
-        let (s, e) = capture_candidate(line).unwrap();
-        assert_eq!(&line[s..e], "password1234");
-        assert!(!entropy::looks_like_secret(&line[s..e]));
+        let long_no_cred = format!("{} {}", "word ".repeat(120), "x".repeat(600));
+        let truncated = truncate_history_line(&long_no_cred);
+        assert!(truncated.contains("[truncated,"), "{truncated}");
+
+        let long_with_tail_cred = format!("{} --token=secret123", "x".repeat(1050));
+        assert_eq!(truncate_history_line(&long_with_tail_cred), long_with_tail_cred);
     }
 
     #[test]
