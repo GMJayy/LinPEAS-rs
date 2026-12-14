@@ -1,4 +1,4 @@
-use linpeas_rs::core::model::Severity;
+use linpeas_rs::core::types::Severity;
 use linpeas_rs::core::sensitive_keys::is_diagnostic_command;
 use linpeas_rs::core::utils::PasswdEntry;
 use linpeas_rs::modules::secrets::{
@@ -75,7 +75,7 @@ fn scan_histories_variable_vs_literal_end_to_end() {
     };
     let res = SecretsModule::scan_histories_for(&[entry]);
     assert_eq!(res.severity, Severity::Info);
-    let joined = res.details.join("\n");
+    let joined = res.findings.join("\n");
     assert!(!joined.contains("gpg --list-secret-keys"));
     assert!(joined.contains("a.pw"));
     assert!(joined.contains("(variable reference, not literal value)"));
