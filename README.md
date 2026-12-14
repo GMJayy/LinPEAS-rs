@@ -80,6 +80,11 @@ stabil untuk diff baseline.
 - Windows dan macOS.
 - Probe metadata cloud.
 
+
+### GTFOBins Database
+
+Repository ships with an empty stub (`src/core/gtfobins_generated.rs`) so builds work offline. Run `./scripts/update-gtfobins.sh` to populate the database from upstream (requires `git`, `python3`, and `pyyaml`).
+
 ## Build
 
 Butuh Rust stable 1.74 atau lebih baru.

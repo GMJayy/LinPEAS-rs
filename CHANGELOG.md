@@ -5,6 +5,15 @@ All notable changes to LinPEAS-rs are documented here. Format follows
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- GTFOBins database infrastructure with `scripts/update-gtfobins.sh` to generate `src/core/gtfobins_generated.rs` from upstream data.
+- SUID binaries not in distro whitelist now lookup GTFOBins database and report `[Critical]` when a known technique exists.
+- Sudo NOPASSWD grants now lookup GTFOBins and report `[Critical]`.
+- File capabilities with dangerous bits now lookup GTFOBins.
+- Repository ships with empty stub database; users run `./scripts/update-gtfobins.sh` to populate from upstream (requires `python3` + `pyyaml`).
+
 ## [1.1.1] - 2026-12-14
 
 ### Fixed

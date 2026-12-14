@@ -678,7 +678,18 @@ impl SuidSgidScanner {
             }
 
             let score = score_privileged(hit, mounts);
-            let severity = score.severity();
+            let bin_name = basename(&hit.path);
+            let gtfo_suid = if hit.suid {
+                gtfobins::find_function(bin_name, gtfobins::GtfobinContext::Suid)
+                    .zip(gtfobins::find(bin_name))
+            } else {
+                None
+            };
+            let severity = if gtfo_suid.is_some() {
+                Severity::Critical
+            } else {
+                score.severity()
+            };
             res.raise(severity);
 
             if severity < Severity::Medium {
@@ -701,17 +712,29 @@ impl SuidSgidScanner {
             }
             listed += 1;
             let mut tags = format!(" [{}]", score.summary());
-            if let Some(hint) = gtfobins::gtfo_hint(basename(&hit.path)) {
+            if let Some(hint) = gtfobins::gtfo_hint(bin_name) {
                 tags.push_str(&format!(" [GTFOBins: {hint}]"));
             }
-            res.push(format!(
+            let mut entry_line = format!(
                 "{} uid={} gid={} {}{}",
                 utils::mode_string(hit.mode),
                 hit.uid,
                 hit.gid,
                 hit.path.display(),
                 tags
-            ));
+            );
+            if let Some((func, entry)) = gtfo_suid {
+                entry_line.push_str(&format!(
+                    "
+    → technique: {}
+    → reference: {}",
+                    func.code.replace('
+', "
+      "),
+                    entry.reference
+                ));
+            }
+            res.push(entry_line);
         }
 
         let accounted = whitelisted + self_owned + unreachable + info_rated + listed + truncated;
@@ -847,7 +870,17 @@ impl SuidSgidScanner {
             if mounts.has_flag(&hit.path, "noexec") {
                 score.add(scoring::NOEXEC_PENALTY, "noexec-mount");
             }
-            res.raise(score.severity());
+            let gtfo_caps = if !dangerous.is_empty() {
+                gtfobins::find_function(name, gtfobins::GtfobinContext::Capabilities)
+                    .zip(gtfobins::find(name))
+            } else {
+                None
+            };
+            if gtfo_caps.is_some() {
+                res.raise(Severity::Critical);
+            } else {
+                res.raise(score.severity());
+            }
 
             if listed >= MAX_LISTED {
                 continue;
@@ -869,6 +902,17 @@ impl SuidSgidScanner {
                     .filter_map(|bit| utils::CAP_NAMES.get(*bit as usize).copied())
                     .collect();
                 line.push_str(&format!(" — dangerous: {}", names.join(",")));
+            }
+            if let Some((func, entry)) = gtfo_caps {
+                line.push_str(&format!(
+                    "
+    → technique: {}
+    → reference: {}",
+                    func.code.replace('
+', "
+      "),
+                    entry.reference
+                ));
             }
             res.push(line);
         }

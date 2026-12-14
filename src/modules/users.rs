@@ -595,7 +595,12 @@ impl UsersModule {
                 continue;
             };
             grants += 1;
-            let bin = grant_binaries(&grant.spec)
+            let grant_bins = grant_binaries(&grant.spec);
+            let gtfo_sudo = grant_bins.iter().find_map(|b| {
+                gtfobins::find_function(b, gtfobins::GtfobinContext::Sudo)
+                    .zip(gtfobins::find(b))
+            });
+            let bin = grant_bins
                 .iter()
                 .find_map(|b| gtfobins::gtfo_hint(b));
             let wildcard = grant
@@ -619,17 +624,30 @@ impl UsersModule {
                 ));
                 res.raise(Severity::Medium);
             } else if grant.nopasswd {
-                match bin {
-                    Some(hint) => {
-                        res.push(format!("passwordless GTFOBins grant: {line} — {hint}"));
-                        res.raise(Severity::Critical);
-                    }
-                    None => {
-                        res.push(format!("passwordless grant: {line}"));
-                        res.raise(Severity::High);
+                if let Some((func, entry)) = gtfo_sudo {
+                    res.push(format!(
+                        "passwordless GTFOBins grant: {line}
+    → technique: {}
+    → reference: {}",
+                        func.code.replace('
+', "
+      "),
+                        entry.reference
+                    ));
+                    res.raise(Severity::Critical);
+                } else {
+                    match bin {
+                        Some(hint) => {
+                            res.push(format!("passwordless GTFOBins grant: {line} — {hint}"));
+                            res.raise(Severity::Critical);
+                        }
+                        None => {
+                            res.push(format!("passwordless grant: {line}"));
+                            res.raise(Severity::High);
+                        }
                     }
                 }
-            } else if bin.is_some() {
+            } else if gtfo_sudo.is_some() || bin.is_some() {
                 res.push(format!(
                     "grant with cached-timestamp bypass potential: {line}"
                 ));
