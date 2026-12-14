@@ -17,12 +17,13 @@ deterministik untuk perbandingan baseline.
 
 ## Penggunaan Cepat
 
-Unduh binary statis dari [GitHub Releases](https://github.com/GMJayy/LinPEAS-rs/releases),
+Unduh binary dari [GitHub Releases](https://github.com/GMJayy/LinPEAS-rs/releases)
+(pilih `glibc` untuk distro Linux umum, atau `musl` jika butuh binary statis),
 beri izin eksekusi, lalu jalankan:
 
 ```sh
-chmod +x linpeas-rs-linux-amd64-musl
-./linpeas-rs-linux-amd64-musl
+chmod +x linpeas-rs-linux-amd64-glibc
+./linpeas-rs-linux-amd64-glibc
 ```
 
 Opsi CLI yang tersedia:
@@ -93,10 +94,10 @@ Membutuhkan `git`, `python3`, dan `pyyaml`.
 Membutuhkan Rust stable `1.74` atau lebih baru:
 
 ```sh
-# Dinamis (glibc)
+# Default (glibc)
 cargo build --release --locked
 
-# Statis (musl, tanpa dependensi runtime)
+# Opsional: static build (musl, untuk lingkungan tanpa glibc / lintas distro)
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl
 ```
@@ -109,8 +110,8 @@ dan `panic = "abort"`. Detail target dan kompatibilitas ada di [BUILD.md](BUILD.
 Setiap tag `v*` menjalankan GitHub Actions untuk tes, build, dan publikasi ke
 GitHub Releases dengan artefak:
 
-- `linpeas-rs-linux-amd64-musl` — binary statis tanpa dependensi runtime.
-- `linpeas-rs-linux-amd64-glibc` — binary dinamis (`libc.so.6`, `libgcc_s.so.1`).
+- `linpeas-rs-linux-amd64-glibc` — build standar untuk mayoritas distro Linux (`libc.so.6`, `libgcc_s.so.1`).
+- `linpeas-rs-linux-amd64-musl` — build statis opsional tanpa dependensi runtime.
 - `SHA256SUMS` — checksum kedua binary.
 
 ## Lisensi
