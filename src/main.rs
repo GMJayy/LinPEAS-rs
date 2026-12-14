@@ -58,6 +58,10 @@ struct Cli {
     /// Disable ANSI colors entirely (NO_COLOR is honored as well)
     #[arg(long)]
     no_color: bool,
+
+    /// Print per-module execution timings to stderr
+    #[arg(long)]
+    profile: bool,
 }
 
 fn main() -> ExitCode {
@@ -115,11 +119,32 @@ fn run() -> Result<ExitCode> {
     // Parallel execution: modules are independent and Send + Sync; a module
     // can never abort the run, it can only report skips.
     let started = Instant::now();
-    let mut results: Vec<AuditResult> = selected
+    let mut module_results: Vec<(&'static str, Duration, Vec<AuditResult>)> = selected
         .par_iter()
-        .flat_map_iter(|m| m.run())
+        .map(|m| {
+            let m_start = Instant::now();
+            let res = m.run();
+            (m.id(), m_start.elapsed(), res)
+        })
         .collect();
     let elapsed = started.elapsed();
+
+    if cli.profile {
+        module_results.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "\n=== Module timings ===");
+        let sum: Duration = module_results.iter().map(|(_, d, _)| *d).sum();
+        for (name, dur, _) in &module_results {
+            let _ = writeln!(err, "{name:<20} {:>10.2?}", dur);
+        }
+        let _ = writeln!(err, "{:<20} {:>10.2?}", "SUM (CPU)", sum);
+        let _ = writeln!(err, "{:<20} {:>10.2?}", "WALL TOTAL", elapsed);
+    }
+
+    let mut results: Vec<AuditResult> = module_results
+        .into_iter()
+        .flat_map(|(_, _, r)| r)
+        .collect();
 
     // Deterministic order — keeps --json output diffable across runs.
     results.sort_by(|a, b| {
