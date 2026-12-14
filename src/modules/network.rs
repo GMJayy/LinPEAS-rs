@@ -314,31 +314,44 @@ impl NetworkModule {
             }
         }
 
-        let mut names: BTreeMap<String, usize> = BTreeMap::new();
+        let mut names: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut entries = 0usize;
         match utils::for_each_line(path, |line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return;
-            }
             let active = line.split('#').next().unwrap_or("").trim();
             if active.is_empty() {
                 return;
             }
+            let mut fields = active.split_whitespace();
+            let Some(ip) = fields.next() else {
+                return;
+            };
+            let is_v6 = ip.contains(':');
             entries += 1;
-            for name in active.split_whitespace().skip(1) {
-                *names.entry(name.to_string()).or_insert(0) += 1;
+            for name in fields {
+                let counts = names.entry(name.to_string()).or_insert((0, 0));
+                if is_v6 {
+                    counts.1 += 1;
+                } else {
+                    counts.0 += 1;
+                }
             }
         }) {
             Ok(()) => {
-                // Standard dual-stack Linux /etc/hosts maps `localhost` to
-                // both 127.0.0.1 and ::1 (count == 2) — not an anomaly.
+                // Dual-stack mappings (one IPv4 + one IPv6 per hostname) are
+                // standard on Linux; only flag multiple addresses in the same
+                // IP family.
                 let duplicates: Vec<String> = names
                     .into_iter()
-                    .filter(|(name, count)| {
-                        *count > 1 && !(name == "localhost" && *count == 2)
+                    .filter(|(_, (v4, v6))| *v4 > 1 || *v6 > 1)
+                    .map(|(name, (v4, v6))| {
+                        if v4 > 1 && v6 > 1 {
+                            format!("{name} (IPv4 ×{v4}, IPv6 ×{v6})")
+                        } else if v4 > 1 {
+                            format!("{name} (IPv4 ×{v4})")
+                        } else {
+                            format!("{name} (IPv6 ×{v6})")
+                        }
                     })
-                    .map(|(name, count)| format!("{name} (×{count})"))
                     .collect();
                 if !duplicates.is_empty() {
                     res.push(format!(
@@ -490,8 +503,27 @@ impl NetworkModule {
             fragments.sort();
             files.extend(fragments);
         }
+        let euid = utils::euid();
+        let groups = utils::process_groups();
         let mut evaluated = 0usize;
         for file in &files {
+            if file != main {
+                if let Ok(meta) = utils::follow_metadata(file) {
+                    let mode = meta.permissions().mode();
+                    if utils::is_world_writable(&meta)
+                        || utils::auditor_owner_writable(mode, meta.uid(), euid)
+                        || utils::auditor_group_writable(mode, meta.gid(), &groups, euid)
+                    {
+                        res.push(format!(
+                            "{} is writable by the auditor ({})",
+                            file.display(),
+                            utils::mode_string(mode)
+                        ));
+                        res.raise(Severity::Critical);
+                        evaluated += 1;
+                    }
+                }
+            }
             let _ = utils::for_each_line(file, |line| {
                 if let Some((severity, finding)) = sshd_line_finding(line) {
                     res.push(format!("{}: {finding}", file.display()));
@@ -501,7 +533,7 @@ impl NetworkModule {
             });
         }
         if evaluated == 0 {
-            res.push("no PermitRootLogin/PermitEmptyPasswords/PasswordAuthentication findings".to_string());
+            res.push("no risky sshd hardening directives found".to_string());
         }
         res
     }
@@ -511,17 +543,10 @@ impl NetworkModule {
         let mut res = AuditResult::new("Network", "NFS exports (/etc/exports)");
         let mut exports = 0usize;
         match utils::for_each_line(Path::new("/etc/exports"), |line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return;
-            }
-            exports += 1;
-            if line.contains("no_root_squash") {
-                res.push(format!("NFS export with no_root_squash: {line}"));
-                res.raise(Severity::High);
-            } else {
-                res.push(format!("NFS export: {line}"));
-                res.raise(Severity::Medium);
+            if let Some((sev, msg)) = classify_nfs_export(line) {
+                exports += 1;
+                res.push(msg);
+                res.raise(sev);
             }
         }) {
             Ok(()) => {
@@ -680,12 +705,13 @@ impl NetworkModule {
 /// Returns (severity, finding text) for the linpeas-relevant hardening
 /// gaps; Match blocks and defaults are left alone.
 pub fn sshd_line_finding(line: &str) -> Option<(Severity, String)> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
+    let active = line.split('#').next().unwrap_or("").trim();
+    if active.is_empty() {
         return None;
     }
-    let (key, value) = line.split_once(char::is_whitespace)?;
-    match (key.to_lowercase().as_str(), value.trim()) {
+    let (key, value) = active.split_once(char::is_whitespace)?;
+    let val = value.trim().to_ascii_lowercase();
+    match (key.to_ascii_lowercase().as_str(), val.as_str()) {
         ("permitrootlogin", "yes") => Some((
             Severity::Medium,
             "PermitRootLogin yes — direct root login over SSH".to_string(),
@@ -694,17 +720,97 @@ pub fn sshd_line_finding(line: &str) -> Option<(Severity, String)> {
             Severity::High,
             "PermitEmptyPasswords yes — accounts without passwords can log in".to_string(),
         )),
+        ("permituserenvironment", "yes") => Some((
+            Severity::Medium,
+            "PermitUserEnvironment yes — user ~/.ssh/environment can alter session env".to_string(),
+        )),
+        ("gatewayports", "yes") => Some((
+            Severity::Medium,
+            "GatewayPorts yes — remote port forwards can bind non-loopback interfaces".to_string(),
+        )),
         ("passwordauthentication", "yes") => Some((
             Severity::Low,
             "PasswordAuthentication yes — password brute-force surface enabled".to_string(),
         )),
+        ("allowagentforwarding", "yes") => Some((
+            Severity::Low,
+            "AllowAgentForwarding yes — forwarded SSH agent sockets exposed on host".to_string(),
+        )),
+        ("x11forwarding", "yes") => Some((
+            Severity::Low,
+            "X11Forwarding yes — X11 forwarding enabled on sshd".to_string(),
+        )),
+        ("permittunnel", "yes") => Some((
+            Severity::Low,
+            "PermitTunnel yes — tun/tap device forwarding enabled on sshd".to_string(),
+        )),
         _ => None,
+    }
+}
+
+/// Classify a single `/etc/exports` line for NFS hardening posture.
+pub fn classify_nfs_export(line: &str) -> Option<(Severity, String)> {
+    let active = line.split('#').next().unwrap_or("").trim();
+    if active.is_empty() {
+        return None;
+    }
+    let has_no_root_squash = active.contains("no_root_squash");
+    let has_insecure = active.contains("insecure");
+    let has_wildcard_rw = active.split_whitespace().skip(1).any(|spec| {
+        spec.starts_with("*(") && (spec.contains("(rw") || spec.contains(",rw"))
+    });
+    if has_no_root_squash {
+        Some((Severity::High, format!("NFS export with no_root_squash: {active}")))
+    } else if has_wildcard_rw {
+        Some((
+            Severity::Medium,
+            format!("NFS export grants wildcard (*) read-write access: {active}"),
+        ))
+    } else if has_insecure {
+        Some((
+            Severity::Medium,
+            format!("NFS export allows unprivileged source ports (insecure): {active}"),
+        ))
+    } else {
+        Some((Severity::Medium, format!("NFS export: {active}")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sshd_hardening_directives_detected() {
+        assert_eq!(
+            sshd_line_finding("PermitRootLogin yes # temp").map(|(s, _)| s),
+            Some(Severity::Medium)
+        );
+        assert_eq!(
+            sshd_line_finding("PermitUserEnvironment YES").map(|(s, _)| s),
+            Some(Severity::Medium)
+        );
+        assert_eq!(
+            sshd_line_finding("AllowAgentForwarding yes").map(|(s, _)| s),
+            Some(Severity::Low)
+        );
+        assert!(sshd_line_finding("# PermitRootLogin yes").is_none());
+        assert!(sshd_line_finding("PermitRootLogin no").is_none());
+    }
+
+    #[test]
+    fn nfs_export_classification() {
+        assert!(classify_nfs_export("# comment").is_none());
+        let (sev, msg) = classify_nfs_export("/srv/share *(rw,no_root_squash)").unwrap();
+        assert_eq!(sev, Severity::High);
+        assert!(msg.contains("no_root_squash"));
+        let (sev, msg) = classify_nfs_export("/srv/pub *(rw,sync,root_squash)").unwrap();
+        assert_eq!(sev, Severity::Medium);
+        assert!(msg.contains("wildcard"));
+        let (sev, msg) = classify_nfs_export("/srv/data 10.0.0.0/24(ro,insecure)").unwrap();
+        assert_eq!(sev, Severity::Medium);
+        assert!(msg.contains("insecure"));
+    }
 
     #[test]
     fn kdeconnect_wildcard_is_common_shape() {

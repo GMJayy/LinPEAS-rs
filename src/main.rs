@@ -268,7 +268,7 @@ mod tests {
     #[test]
     #[ignore = "full live host audit (walks entire /); run with: cargo test --release -- --ignored"]
     fn summary_counts_match_declared_checks() {
-        const DECLARED_CHECKS: usize = 79;
+        const DECLARED_CHECKS: usize = 80;
         let results: Vec<AuditResult> = linpeas_rs::modules::registry()
             .iter()
             .flat_map(|module| module.audit())

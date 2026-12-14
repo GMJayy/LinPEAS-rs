@@ -363,6 +363,7 @@ impl AuditModule for UsersModule {
                 self.check_pam(),
                 self.check_sddm_autologin(),
                 self.check_nsswitch(),
+                self.check_enterprise_identity(),
                 self.check_ssh_keys(&entries),
                 self.check_authorized_keys(&entries),
             ],
@@ -589,7 +590,8 @@ impl UsersModule {
             if !line.contains('(') || line.starts_with("User ") || line.starts_with("Matching") || line.starts_with("Commands") || line.starts_with("Runas") {
                 continue;
             }
-            let Some(grant) = parse_sudo_grant_line(line.trim()) else {
+            let line = line.trim();
+            let Some(grant) = parse_sudo_grant_line(line) else {
                 continue;
             };
             grants += 1;
@@ -973,6 +975,82 @@ impl UsersModule {
             Err(err) => {
                 res.skip_reason = Some(err.skip_reason());
             }
+        }
+        res
+    }
+
+    /// Enterprise identity & directory configuration posture (SSSD / Kerberos).
+    /// Stat-only for secret files (`/etc/krb5.keytab`, `/etc/sssd/sssd.conf`) —
+    /// contents are never read.
+    fn check_enterprise_identity(&self) -> AuditResult {
+        let mut res = AuditResult::new(
+            "Users",
+            "Enterprise identity & directory configs (SSSD / Kerberos)",
+        );
+        let euid = utils::euid();
+        let groups = utils::process_groups();
+        let mut present = 0usize;
+
+        for (label, path_str) in [
+            ("Kerberos keytab", "/etc/krb5.keytab"),
+            ("SSSD configuration", "/etc/sssd/sssd.conf"),
+        ] {
+            let path = Path::new(path_str);
+            let Ok(meta) = utils::follow_metadata(path) else {
+                continue;
+            };
+            present += 1;
+            let mode = meta.permissions().mode();
+            let writable = utils::is_world_writable(&meta)
+                || utils::auditor_owner_writable(mode, meta.uid(), euid)
+                || utils::auditor_group_writable(mode, meta.gid(), &groups, euid);
+            let readable = utils::is_world_readable(&meta)
+                || (euid != 0 && mode & 0o040 != 0 && groups.contains(&meta.gid()));
+            if writable {
+                res.push(format!(
+                    "{path_str} ({label}) is writable by the auditor ({}) — identity config/keytab can be modified",
+                    utils::mode_string(mode)
+                ));
+                res.raise(Severity::Critical);
+            } else if readable {
+                res.push(format!(
+                    "{path_str} ({label}) is readable by the auditor ({}) — tighten permissions to 0600 root:root",
+                    utils::mode_string(mode)
+                ));
+                res.raise(Severity::High);
+            } else {
+                res.push(format!(
+                    "{path_str} ({label}) present, restricted ({})",
+                    utils::mode_string(mode)
+                ));
+            }
+        }
+
+        let krb5_conf = Path::new("/etc/krb5.conf");
+        if let Ok(meta) = utils::follow_metadata(krb5_conf) {
+            present += 1;
+            let mode = meta.permissions().mode();
+            let writable = utils::is_world_writable(&meta)
+                || utils::auditor_owner_writable(mode, meta.uid(), euid)
+                || utils::auditor_group_writable(mode, meta.gid(), &groups, euid);
+            if writable {
+                res.push(format!(
+                    "/etc/krb5.conf is writable by the auditor ({}) — Kerberos realm/KDC config can be altered",
+                    utils::mode_string(mode)
+                ));
+                res.raise(Severity::High);
+            } else {
+                res.push(format!(
+                    "/etc/krb5.conf present ({})",
+                    utils::mode_string(mode)
+                ));
+            }
+        }
+
+        if present == 0 {
+            res.skip_reason = Some(SkipReason::NotApplicable {
+                detail: "no SSSD or Kerberos configuration found".to_string(),
+            });
         }
         res
     }

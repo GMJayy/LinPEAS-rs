@@ -1180,9 +1180,35 @@ impl SuidSgidScanner {
                 let Ok(lmeta) = utils::symlink_metadata(entry.path()) else {
                     continue;
                 };
-                if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+                if lmeta.file_type().is_symlink() {
                     // Symlinked unit entries are judged when their real
                     // target is walked — no duplicate flags.
+                    continue;
+                }
+                if lmeta.is_dir() {
+                    // Check writable systemd unit/drop-in directories themselves
+                    // (e.g. /etc/systemd/system or *.service.d/) where drop-in
+                    // overrides could be planted.
+                    if *root == "/etc/systemd/system" {
+                        let mode = lmeta.permissions().mode();
+                        let owner = utils::auditor_owner_writable(mode, lmeta.uid(), euid);
+                        let group = utils::auditor_group_writable(mode, lmeta.gid(), &groups, euid);
+                        if utils::is_world_writable(&lmeta) || owner || group {
+                            res.push(format!(
+                                "{} directory is writable by the auditor ({}) — systemd drop-in overrides can be added",
+                                entry.path().display(),
+                                utils::mode_string(mode)
+                            ));
+                            res.raise(Severity::High);
+                            flagged += 1;
+                            if flagged >= MAX_LISTED {
+                                break 'roots;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !lmeta.is_file() {
                     continue;
                 }
                 scanned += 1;
@@ -1206,6 +1232,38 @@ impl SuidSgidScanner {
                     flagged += 1;
                     if flagged >= MAX_LISTED {
                         break 'roots;
+                    }
+                }
+                // For custom /etc/systemd/system units and drop-ins, also verify
+                // that ExecStart / EnvironmentFile targets are not writable.
+                if *root == "/etc/systemd/system"
+                    && matches!(
+                        entry.path().extension().and_then(|e| e.to_str()),
+                        Some("service" | "conf")
+                    )
+                {
+                    if let Ok(content) = utils::read_small(entry.path(), 65_536) {
+                        for target in extract_systemd_target_paths(&content) {
+                            let Ok(tmeta) = utils::follow_metadata(&target) else {
+                                continue;
+                            };
+                            let tmode = tmeta.permissions().mode();
+                            let towner = utils::auditor_owner_writable(tmode, tmeta.uid(), euid);
+                            let tgroup = utils::auditor_group_writable(tmode, tmeta.gid(), &groups, euid);
+                            if utils::is_world_writable(&tmeta) || towner || tgroup {
+                                res.push(format!(
+                                    "{} references writable target {} ({})",
+                                    entry.path().display(),
+                                    target.display(),
+                                    utils::mode_string(tmode)
+                                ));
+                                res.raise(Severity::High);
+                                flagged += 1;
+                                if flagged >= MAX_LISTED {
+                                    break 'roots;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1598,6 +1656,38 @@ fn fstab_line_finding(line: &str) -> Option<(Severity, String)> {
     None
 }
 
+/// Extract absolute file paths referenced by `ExecStart`, `ExecStartPre`,
+/// `ExecStartPost`, and `EnvironmentFile` directives in a systemd unit file.
+pub fn extract_systemd_target_paths(content: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !matches!(
+            key,
+            "ExecStart" | "ExecStartPre" | "ExecStartPost" | "EnvironmentFile"
+        ) {
+            continue;
+        }
+        // Strip leading systemd command prefixes (-, @, +, !, :).
+        let cleaned = val.trim().trim_start_matches(|c| matches!(c, '-' | '@' | '+' | '!' | ':'));
+        let first = cleaned.split_whitespace().next().unwrap_or("");
+        if first.starts_with('/') {
+            let p = PathBuf::from(first);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,6 +1696,25 @@ mod tests {
     /// Triage round 6 (P2-B): credential-file evidence states — empty and
     /// comment-only stay Info, unreadable non-empty escalates with the
     /// byte count from stat().
+    #[test]
+    fn parses_systemd_exec_and_env_targets() {
+        let unit = "[Service]
+# ExecStart=/ignored/comment
+ExecStart=-+/usr/local/bin/backup.sh --full
+EnvironmentFile=-/etc/default/custom-app
+ExecStartPre=@/opt/scripts/prep.py
+";
+        let paths = extract_systemd_target_paths(unit);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/usr/local/bin/backup.sh"),
+                PathBuf::from("/etc/default/custom-app"),
+                PathBuf::from("/opt/scripts/prep.py"),
+            ]
+        );
+    }
+
     #[test]
     fn credential_file_evidence_states() {
         let tmp = tempfile::tempdir().unwrap();

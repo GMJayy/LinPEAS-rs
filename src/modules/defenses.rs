@@ -24,6 +24,11 @@ const HARDENING_SYSCTLS: &[(&str, &str, u64)] = &[
     ("/proc/sys/fs/protected_symlinks", "fs.protected_symlinks", 64),
     ("/proc/sys/fs/protected_hardlinks", "fs.protected_hardlinks", 64),
     ("/proc/sys/fs/protected_fifos", "fs.protected_fifos", 64),
+    ("/proc/sys/fs/protected_regular", "fs.protected_regular", 64),
+    ("/proc/sys/kernel/unprivileged_userns_clone", "kernel.unprivileged_userns_clone", 64),
+    ("/proc/sys/kernel/kexec_load_disabled", "kernel.kexec_load_disabled", 64),
+    ("/proc/sys/net/ipv4/conf/all/rp_filter", "net.ipv4.conf.all.rp_filter", 64),
+    ("/proc/sys/net/ipv4/conf/all/accept_redirects", "net.ipv4.conf.all.accept_redirects", 64),
     ("/proc/sys/kernel/sysrq", "kernel.sysrq", 64),
 ];
 
@@ -72,6 +77,24 @@ impl DefensesModule {
                         res.push("AppArmor: installed, auditor unconfined".to_string());
                     } else {
                         res.push(format!("AppArmor: auditor confined to '{profile}'"));
+                    }
+                    if let Ok(profiles_raw) =
+                        utils::read_small(Path::new("/sys/kernel/security/apparmor/profiles"), 262_144)
+                    {
+                        let (enforce, complain) = summarize_apparmor_profiles(&profiles_raw);
+                        if enforce == 0 && complain == 0 {
+                            res.push("AppArmor: 0 profiles loaded".to_string());
+                            res.raise(Severity::Low);
+                        } else if enforce == 0 {
+                            res.push(format!(
+                                "AppArmor: 0 profiles in enforce mode ({complain} in complain mode)"
+                            ));
+                            res.raise(Severity::Low);
+                        } else {
+                            res.push(format!(
+                                "AppArmor profiles loaded: {enforce} enforce, {complain} complain"
+                            ));
+                        }
                     }
                 }
                 Err(_) => {
@@ -139,6 +162,26 @@ impl DefensesModule {
                 }
                 "fs.protected_fifos" if numeric == 0 => {
                     res.push(format!("{label}={value} — FIFO abuse in sticky dirs possible"));
+                    res.raise(Severity::Low);
+                }
+                "fs.protected_regular" if numeric == 0 => {
+                    res.push(format!("{label}={value} — regular-file creation in sticky dirs unprotected"));
+                    res.raise(Severity::Low);
+                }
+                "kernel.unprivileged_userns_clone" if numeric == 1 => {
+                    res.push(format!("{label}={value} — unprivileged user namespaces enabled"));
+                    res.raise(Severity::Low);
+                }
+                "kernel.kexec_load_disabled" if numeric == 0 => {
+                    res.push(format!("{label}={value} — kexec kernel loading not locked"));
+                    res.raise(Severity::Low);
+                }
+                "net.ipv4.conf.all.rp_filter" if numeric == 0 => {
+                    res.push(format!("{label}={value} — reverse-path filtering disabled"));
+                    res.raise(Severity::Low);
+                }
+                "net.ipv4.conf.all.accept_redirects" if numeric == 1 => {
+                    res.push(format!("{label}={value} — ICMP redirects accepted"));
                     res.raise(Severity::Low);
                 }
                 // 176 = sync(16) + remount-ro(32) + boot(128): the Ubuntu
@@ -391,5 +434,32 @@ mod tests {
             assert!(!label.is_empty());
             assert!(*max >= 32);
         }
+    }
+}
+
+/// Count `(enforce, complain)` profiles from `/sys/kernel/security/apparmor/profiles`.
+pub fn summarize_apparmor_profiles(content: &str) -> (usize, usize) {
+    let mut enforce = 0usize;
+    let mut complain = 0usize;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("(enforce)") {
+            enforce += 1;
+        } else if trimmed.ends_with("(complain)") {
+            complain += 1;
+        }
+    }
+    (enforce, complain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_apparmor_profile_modes() {
+        let sample = "/usr/sbin/sshd (enforce)\n/usr/bin/man (complain)\n/usr/sbin/cupsd (enforce)\n";
+        assert_eq!(summarize_apparmor_profiles(sample), (2, 1));
+        assert_eq!(summarize_apparmor_profiles(""), (0, 0));
     }
 }
