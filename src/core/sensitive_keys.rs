@@ -56,6 +56,27 @@ pub fn is_credential_key(key: &str) -> bool {
     CREDENTIAL_KEY_PATTERNS.iter().any(|p| k.contains(p))
 }
 
+
+/// Returns `true` if `line` is a read-only/diagnostic command (e.g. `gpg --list-*`,
+/// `ssh-add -l`, `keyctl show`, `openssl list`) whose flags such as
+/// `--list-secret-keys` must not be classified as `CredentialLeak`.
+pub fn is_diagnostic_command(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let cmd = first.rsplit('/').next().unwrap_or(first);
+    let args: Vec<&str> = tokens.collect();
+
+    match cmd {
+        "gpg" | "gpg2" => args.iter().any(|a| a.starts_with("--list-")),
+        "ssh-add" => args.iter().any(|a| *a == "-l" || *a == "-L"),
+        "keyctl" => args.first().copied() == Some("show"),
+        "openssl" => args.first().copied() == Some("list"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +98,14 @@ mod tests {
         assert!(is_credential_key("token"));
         assert!(is_credential_key("Bearer"));
         assert!(is_credential_key("password"));
+    }
+    #[test]
+    fn diagnostic_commands_excluded() {
+        assert!(is_diagnostic_command("gpg --list-secret-keys --keyid-format=LONG"));
+        assert!(is_diagnostic_command("gpg --list-keys"));
+        assert!(is_diagnostic_command("ssh-add -l"));
+        assert!(is_diagnostic_command("keyctl show"));
+        assert!(is_diagnostic_command("openssl list -providers"));
+        assert!(!is_diagnostic_command("wpscan --api-token 7xSxRBgy"));
     }
 }

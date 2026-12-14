@@ -431,9 +431,15 @@ impl SecretsModule {
                                 return;
                             }
                             let display_line = truncate_history_line(line);
+                            let sev = credential_leak_severity(line);
+                            let suffix = if sev == Severity::Info {
+                                " (variable reference, not literal value)"
+                            } else {
+                                ""
+                            };
                             raw_findings.push((
-                                format!("{}{owner_tag}: {display_line}", path.display()),
-                                Severity::Medium,
+                                format!("{}{owner_tag}: {display_line}{suffix}", path.display()),
+                                sev,
                             ));
                             cred_leaks += 1;
                         }
@@ -777,6 +783,11 @@ pub fn classify_history_line(line: &str) -> HistoryLineKind {
         }
     }
 
+    // Diagnostic / read-only key-listing commands are LocalRead, not CredentialLeak.
+    if sensitive_keys::is_diagnostic_command(trimmed) {
+        return HistoryLineKind::LocalRead;
+    }
+
     // Priority 2: explicit credential leak patterns + shared `is_credential_key` check.
     let leak_patterns = [
         "Authorization:",
@@ -833,36 +844,245 @@ pub fn dedupe_history(lines: Vec<String>) -> Vec<(String, usize)> {
     result
 }
 
-/// Truncate overly long history lines (>1000 chars) at the nearest
-/// whitespace before 1000 chars with `[truncated, N chars total]`.
+fn split_tokens_with_offsets(line: &str) -> Vec<(&str, usize, usize)> {
+    let mut tokens = Vec::new();
+    let mut in_tok = false;
+    let mut start = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if in_tok {
+                tokens.push((&line[start..idx], start, idx));
+                in_tok = false;
+            }
+        } else if !in_tok {
+            start = idx;
+            in_tok = true;
+        }
+    }
+    if in_tok {
+        tokens.push((&line[start..], start, line.len()));
+    }
+    tokens
+}
+
+fn clean_cred_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | ']' | '\\'))
+}
+
+/// Extract `(cleaned_value, end_byte_offset)` pairs for credential values in a history line.
+pub fn extract_credential_values(line: &str) -> Vec<(String, usize)> {
+    let tokens = split_tokens_with_offsets(line);
+    let mut out = Vec::new();
+
+    for (i, &(tok, _start, end)) in tokens.iter().enumerate() {
+        if (tok.eq_ignore_ascii_case("bearer") || tok.ends_with("Bearer")) && i + 1 < tokens.len()
+        {
+            let (next_tok, _, next_end) = tokens[i + 1];
+            let cleaned = clean_cred_token(next_tok);
+            if !cleaned.is_empty() {
+                out.push((cleaned.to_string(), next_end));
+            }
+            continue;
+        }
+
+        if tok == "sshpass" {
+            for j in (i + 1)..tokens.len() {
+                let (t, _, t_end) = tokens[j];
+                if t == "-p" && j + 1 < tokens.len() {
+                    let (v, _, v_end) = tokens[j + 1];
+                    out.push((clean_cred_token(v).to_string(), v_end));
+                    break;
+                } else if let Some(rest) = t.strip_prefix("-p") {
+                    if !rest.is_empty() {
+                        out.push((clean_cred_token(rest).to_string(), t_end));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if tok == "curl" {
+            for j in (i + 1)..tokens.len() {
+                let (t, _, _) = tokens[j];
+                if (t == "-u" || t == "--user") && j + 1 < tokens.len() {
+                    let (v, _, v_end) = tokens[j + 1];
+                    let val = v.split_once(':').map(|(_, p)| p).unwrap_or(v);
+                    let cleaned = clean_cred_token(val);
+                    if !cleaned.is_empty() {
+                        out.push((cleaned.to_string(), v_end));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if tok == "mysql" || tok == "mysqldump" {
+            for j in (i + 1)..tokens.len() {
+                let (t, _, t_end) = tokens[j];
+                if let Some(rest) = t.strip_prefix("-p") {
+                    if !rest.is_empty() && !t.starts_with("--") {
+                        out.push((clean_cred_token(rest).to_string(), t_end));
+                    }
+                }
+            }
+        }
+
+        if let Some((k, v)) = tok.split_once('=').or_else(|| tok.split_once(':')) {
+            let param = k
+                .rsplit(['/', '?', '&', ';', ',', '{', '('])
+                .next()
+                .unwrap_or(k);
+            if sensitive_keys::is_credential_key(param) {
+                let cleaned = clean_cred_token(v);
+                if !cleaned.is_empty() {
+                    out.push((cleaned.to_string(), end));
+                } else if i + 1 < tokens.len() {
+                    let (next_tok, _, next_end) = tokens[i + 1];
+                    let next_cleaned = clean_cred_token(next_tok);
+                    if !next_cleaned.is_empty() {
+                        out.push((next_cleaned.to_string(), next_end));
+                    }
+                }
+            }
+        } else if tok.starts_with("--") && sensitive_keys::is_credential_key(tok) {
+            if i + 1 < tokens.len() {
+                let (next_tok, _, next_end) = tokens[i + 1];
+                let cleaned = clean_cred_token(next_tok);
+                if !cleaned.is_empty() {
+                    out.push((cleaned.to_string(), next_end));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn is_lower_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first == b'_')
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Returns `true` if `val` matches a variable reference pattern rather than a literal secret:
+/// - `^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$` (e.g. `a.pw`, `self.password`)
+/// - `^\$\{?[A-Z_]+\}?$` (e.g. `$PASSWORD`, `${TOKEN}`)
+/// - `^\$[a-z_][a-z0-9_]*$` (e.g. `$pw`, `$api_token`)
+pub fn is_variable_reference(val: &str) -> bool {
+    let v = clean_cred_token(val);
+    if v.is_empty() {
+        return false;
+    }
+    if let Some((left, right)) = v.split_once('.') {
+        if !right.contains('.') && is_lower_ident(left) && is_lower_ident(right) {
+            return true;
+        }
+    }
+    if let Some(rest) = v.strip_prefix('$') {
+        let inner = if let Some(braced) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+        {
+            braced
+        } else if !rest.starts_with('{') && !rest.ends_with('}') {
+            rest
+        } else {
+            ""
+        };
+        if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+            return true;
+        }
+        if is_lower_ident(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `Severity::Info` when all extracted credential values on a `CredentialLeak`
+/// line are variable references (e.g. `a.pw`, `$PASSWORD`, `${TOKEN}`), otherwise `Severity::Medium`.
+pub fn credential_leak_severity(line: &str) -> Severity {
+    let vals = extract_credential_values(line);
+    if !vals.is_empty() && vals.iter().all(|(v, _)| is_variable_reference(v)) {
+        Severity::Info
+    } else {
+        Severity::Medium
+    }
+}
+
+/// Truncate overly long history lines (>1000 chars) with `[truncated, N chars total]`.
+/// When a credential is detected in the line, extends the cut point so the full
+/// credential plus 50 chars of trailing context remain visible.
 pub fn truncate_history_line(line: &str) -> String {
     let total_chars = line.chars().count();
     if total_chars <= 1000 {
         return line.to_string();
     }
+
+    let min_chars = if classify_history_line(line) == HistoryLineKind::CredentialLeak {
+        extract_credential_values(line)
+            .into_iter()
+            .map(|(_, end_byte)| line[..end_byte].chars().count().saturating_add(50))
+            .max()
+            .unwrap_or(1000)
+    } else {
+        0
+    };
+
+    let target_chars = 1000.max(min_chars);
+    if target_chars >= total_chars {
+        return line.to_string();
+    }
+
     let cut_byte = line
         .char_indices()
-        .nth(1000)
+        .nth(target_chars)
         .map(|(i, _)| i)
         .unwrap_or(line.len());
-    let prefix = &line[..cut_byte];
-    let word_cut = prefix
-        .rfind(char::is_whitespace)
-        .filter(|&pos| pos >= 500)
-        .unwrap_or(cut_byte);
+
+    let min_byte = if min_chars > 0 {
+        line.char_indices()
+            .nth(min_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(line.len())
+    } else {
+        500
+    };
+
+    let word_cut = if min_chars > 1000 {
+        cut_byte
+    } else {
+        line[..cut_byte]
+            .rfind(char::is_whitespace)
+            .filter(|&pos| pos >= min_byte)
+            .unwrap_or(cut_byte)
+    };
+
     format!(
         "{}... [truncated, {total_chars} chars total]",
         line[..word_cut].trim_end()
     )
 }
 
-/// Format a raw history finding for `path` with optional `(N occurrences)` suffix.
+/// Format a raw history finding for `path` with optional variable-reference annotation
+/// and `(N occurrences)` suffix.
 pub fn format_history_finding(path: &Path, line: &str, count: usize) -> String {
     let truncated = truncate_history_line(line);
-    if count > 1 {
-        format!("{}: {truncated} ({count} occurrences)", path.display())
+    let var_note = if classify_history_line(line) == HistoryLineKind::CredentialLeak
+        && credential_leak_severity(line) == Severity::Info
+    {
+        " (variable reference, not literal value)"
     } else {
-        format!("{}: {truncated}", path.display())
+        ""
+    };
+    if count > 1 {
+        format!(
+            "{}: {truncated}{var_note} ({count} occurrences)",
+            path.display()
+        )
+    } else {
+        format!("{}: {truncated}{var_note}", path.display())
     }
 }
 

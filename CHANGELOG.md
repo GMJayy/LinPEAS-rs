@@ -5,6 +5,13 @@ All notable changes to LinPEAS-rs are documented here. Format follows
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
 
+## [1.1.1] - 2026-12-14
+
+### Fixed
+- Smart truncation in `modules::secrets::truncate_history_line`: when a >1000-char shell history line contains a detected credential, extends the cut point so the full credential value plus 50 characters of trailing context remain visible before `[truncated, N chars total]`; non-credential lines >1000 chars still truncate at 1000 chars.
+- Diagnostic key-listing commands (`gpg --list-*`, `ssh-add -l`, `keyctl show`, `openssl list`) are excluded from `CredentialLeak` in `core::sensitive_keys::is_diagnostic_command` and classified as `HistoryLineKind::LocalRead`.
+- Variable-reference credential values (`a.pw`, `self.password`, `$PASSWORD`, `${TOKEN}`, `$pw`) are downgraded from `Medium` to `Info` with `(variable reference, not literal value)` annotation, while literal values (`attackerpass1`, `ADMIN123`, API tokens) remain `Medium`.
+
 ## [1.1.0] - 2026-12-14
 
 ### Changed (BREAKING)
