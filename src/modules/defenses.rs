@@ -427,6 +427,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counts_apparmor_profile_modes() {
+        let sample = "/usr/sbin/sshd (enforce)\n/usr/bin/man (complain)\n/usr/sbin/cupsd (enforce)\n";
+        assert_eq!(summarize_apparmor_profiles(sample), (2, 1));
+        assert_eq!(summarize_apparmor_profiles(""), (0, 0));
+    }
+
+    #[test]
     fn hardening_table_paths_exist_or_are_absent_gracefully() {
         // Every sysctl path is absolute and under /proc/sys.
         for (path, label, max) in HARDENING_SYSCTLS {
@@ -452,14 +459,3 @@ pub fn summarize_apparmor_profiles(content: &str) -> (usize, usize) {
     (enforce, complain)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_apparmor_profile_modes() {
-        let sample = "/usr/sbin/sshd (enforce)\n/usr/bin/man (complain)\n/usr/sbin/cupsd (enforce)\n";
-        assert_eq!(summarize_apparmor_profiles(sample), (2, 1));
-        assert_eq!(summarize_apparmor_profiles(""), (0, 0));
-    }
-}

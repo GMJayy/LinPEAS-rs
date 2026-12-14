@@ -1,6 +1,6 @@
 [package]
 name = "linpeas-rs"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 rust-version = "1.74"
 description = "Modular, zero-fork Linux privilege-escalation & security auditing CLI (Rust rewrite of linpeas.sh)"
