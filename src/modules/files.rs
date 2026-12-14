@@ -725,12 +725,8 @@ impl SuidSgidScanner {
             );
             if let Some((func, entry)) = gtfo_suid {
                 entry_line.push_str(&format!(
-                    "
-    → technique: {}
-    → reference: {}",
-                    func.code.replace('
-', "
-      "),
+                    "\n    → technique: {}\n    → reference: {}",
+                    func.code.replace('\n', "\n      "),
                     entry.reference
                 ));
             }
@@ -905,12 +901,8 @@ impl SuidSgidScanner {
             }
             if let Some((func, entry)) = gtfo_caps {
                 line.push_str(&format!(
-                    "
-    → technique: {}
-    → reference: {}",
-                    func.code.replace('
-', "
-      "),
+                    "\n    → technique: {}\n    → reference: {}",
+                    func.code.replace('\n', "\n      "),
                     entry.reference
                 ));
             }

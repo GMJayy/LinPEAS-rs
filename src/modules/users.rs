@@ -626,12 +626,8 @@ impl UsersModule {
             } else if grant.nopasswd {
                 if let Some((func, entry)) = gtfo_sudo {
                     res.push(format!(
-                        "passwordless GTFOBins grant: {line}
-    → technique: {}
-    → reference: {}",
-                        func.code.replace('
-', "
-      "),
+                        "passwordless GTFOBins grant: {line}\n    → technique: {}\n    → reference: {}",
+                        func.code.replace('\n', "\n      "),
                         entry.reference
                     ));
                     res.raise(Severity::Critical);
