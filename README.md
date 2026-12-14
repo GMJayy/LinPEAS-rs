@@ -33,11 +33,12 @@ Opsi CLI yang tersedia:
 ./linpeas-rs --json > out.json    # laporan JSON deterministik ke stdout
 ./linpeas-rs --only files,users   # jalankan modul tertentu saja
 ./linpeas-rs --profile            # tampilkan durasi per modul di stderr
+./linpeas-rs --exit-code          # kembalikan exit code 0-4 sesuai severity tertinggi
 ./linpeas-rs --color              # paksa warna ANSI meski stdout bukan TTY
 ./linpeas-rs --no-color           # matikan warna ANSI (juga menghormati NO_COLOR)
 ```
 
-Exit code mengikuti severity tertinggi yang ditemukan:
+Secara default, scan yang selesai normal keluar dengan `0`. Jika `--exit-code` diberikan, exit code mengikuti severity tertinggi:
 
 | Exit Code | Severity |
 | --------- | -------- |

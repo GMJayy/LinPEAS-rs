@@ -62,6 +62,10 @@ struct Cli {
     /// Print per-module execution timings to stderr
     #[arg(long)]
     profile: bool,
+
+    /// Return highest finding severity (0-4) as the process exit code
+    #[arg(long)]
+    exit_code: bool,
 }
 
 fn main() -> ExitCode {
@@ -160,7 +164,12 @@ fn run() -> Result<ExitCode> {
     } else {
         print_report(&results, should_color(&cli), elapsed);
     }
-    Ok(ExitCode::from(max_severity_exit_code(&results)))
+    let code = if cli.exit_code {
+        max_severity_exit_code(&results)
+    } else {
+        0
+    };
+    Ok(ExitCode::from(code))
 }
 
 /// Map the highest non-skipped finding severity to process exit code:
