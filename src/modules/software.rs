@@ -222,7 +222,6 @@ impl SoftwareModule {
         }
 
         let mut hints = 0usize;
-        let mut backported = 0usize;
         let mut versions = 0usize;
         for (package, product) in SCANNED_PACKAGES {
             let Some(version) = db.get(*package) else {
@@ -230,34 +229,21 @@ impl SoftwareModule {
             };
             versions += 1;
             for hint in cve::hints_for(product, version) {
-                if cve::distro_changelog_mentions_cve(package, hint.id) {
-                    // The distro changelog documents the fix — an upstream
-                    // range comparison here would be a false positive
-                                       // (Ubuntu patched sudo 1.9.15p5 in place).
-                    res.push(format!(
-                        "{package} ({product}) {version} — {}: {} — distro changelog documents the fix (backported); not treated as a finding",
-                        hint.id, hint.note
-                    ));
-                    backported += 1;
-                } else {
-                    res.push(cve::render_hint(
-                        &format!("{package} ({product})"),
-                        version,
-                        hint,
-                    ));
-                    res.raise(Severity::Low);
-                    hints += 1;
-                }
+                let mentioned = cve::distro_changelog_mentions_cve(package, hint.id);
+                res.push(cve::render_distro_hint(
+                    &format!("{package} ({product})"),
+                    version,
+                    hint,
+                    mentioned,
+                ));
+                res.raise(Severity::Low);
+                hints += 1;
             }
         }
 
-        if hints == 0 && backported == 0 {
+        if hints == 0 {
             res.push(format!(
                 "{versions} audited package version(s) found — no known CVE hints (hint table: sudo, polkit, openssh-server, vim, libc6, screen)"
-            ));
-        } else if hints == 0 {
-            res.push(format!(
-                "{backported} upstream-range hint(s) resolved as distro backports via the local changelog"
             ));
         }
         res

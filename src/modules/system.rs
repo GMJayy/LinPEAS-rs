@@ -160,15 +160,9 @@ impl SystemModule {
                     ));
                 } else {
                     for hint in hints {
-                        if cve::distro_changelog_mentions_cve("sudo", hint.id) {
-                            res.push(format!(
-                                "sudo {version} — {}: {} — distro changelog documents the fix (backported); not treated as a finding",
-                                hint.id, hint.note
-                            ));
-                        } else {
-                            res.push(cve::render_hint("sudo", version, hint));
-                            res.raise(Severity::Low);
-                        }
+                        let mentioned = cve::distro_changelog_mentions_cve("sudo", hint.id);
+                        res.push(cve::render_distro_hint("sudo", version, hint, mentioned));
+                        res.raise(Severity::Low);
                     }
                 }
             }

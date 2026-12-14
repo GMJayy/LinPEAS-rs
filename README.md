@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/GMJayy/LinPEAS-rs?style=flat-square)](https://github.com/GMJayy/LinPEAS-rs/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/GMJayy/LinPEAS-rs/ci.yml?branch=main&style=flat-square)](https://github.com/GMJayy/LinPEAS-rs/actions/workflows/ci.yml)
-![Rust](https://img.shields.io/badge/rust-1.74%2B-orange?style=flat-square)
+![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-linux%20amd64-blue?style=flat-square)
 ![Tests](https://img.shields.io/badge/tests-146-brightgreen?style=flat-square)
 ![Checks](https://img.shields.io/badge/checks-80-informational?style=flat-square)
@@ -63,7 +63,7 @@ Secara default, scan yang selesai normal keluar dengan `0`. Jika `--exit-code` d
 | `files` | SUID/SGID + GTFOBins, file capabilities, file/direktori world-writable, `fstab`, `/etc` writable, `ld.so.preload`, unit systemd & udev, backup, mount aktif |
 | `users` | Akun UID 0, `/etc/shadow`, `sudoers`, `sudo -n -l` + GTFOBins, grup istimewa, `doas`, anomali PAM, autologin SDDM, NSS, kunci `.ssh` & `authorized_keys` |
 | `processes` | Cron & systemd timer, proses EDR/AV, `cwd` proses UID 0, binary terhapus yang masih berjalan, argumen `cmdline` |
-| `system` | `os-release`, kernel & uptime, cek backport CVE `sudo`/`libc6` dari changelog distro, higiene `PATH`, environment variables, ASLR & `kptr_restrict` |
+| `system` | `os-release`, kernel & uptime, hint CVE `sudo` dengan konteks changelog distro, higiene `PATH`, environment variables, ASLR & `kptr_restrict` |
 | `network` | Listener TCP/UDP dari `/proc`, interface, `hosts` & `resolv.conf`, `sshd_config`, export NFS, VPN, SNMP, Samba |
 | `software` | Jumlah paket terpasang, utilitas audit/build di `PATH`, snap/flatpak, direktori paket lokal |
 | `secrets` | File kredensial home, shell history (raw output, deduplikasi, klasifikasi leak vs local read), config `/etc` & web root, auth registry Docker, PSK Wi-Fi |
@@ -73,7 +73,7 @@ Secara default, scan yang selesai normal keluar dengan `0`. Jika `--exit-code` d
 
 ## Batasan
 
-- Bukan scanner CVE menyeluruh: deteksi CVE terbatas pada hint versi lokal dengan pengecekan backport dari changelog distro.
+- Deteksi CVE terbatas pada hint versi paket lokal. Penyebutan CVE di changelog ditampilkan sebagai konteks dengan status perbaikan yang belum terverifikasi.
 - Tidak melakukan eksploitasi, fuzzing, atau eksekusi payload.
 - Hanya mendukung Linux (x86_64 glibc dan musl).
 
@@ -92,7 +92,7 @@ Membutuhkan `git`, `python3`, dan `pyyaml`.
 
 ## Build dari Source
 
-Membutuhkan Rust stable `1.74` atau lebih baru:
+Membutuhkan Rust stable `1.85` atau lebih baru:
 
 ```sh
 # Default (glibc)

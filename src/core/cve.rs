@@ -11,7 +11,7 @@
 //! - the dpkg version database is read once from /var/lib/dpkg/status —
 //!   no `dpkg-query` fork, no `sudo` invocation;
 //! - hints whose CVE id already appears in the distro's own changelog
-//!   (`/usr/share/doc/<pkg>/changelog.Debian.gz`) are flagged as backported
+//!   (`/usr/share/doc/<pkg>/changelog.Debian.gz`) are annotated for review
 //!   — Ubuntu patched sudo 1.9.15p5 in-place for CVE-2025-32463, so an
 //!   upstream-range comparison alone would false-positive for years.
 
@@ -208,10 +208,9 @@ pub fn render_hint(product: &str, version: &str, hint: &CveHint) -> String {
     )
 }
 
-/// True when the distro's own changelog already documents this CVE — the
-/// fix was backported in place, so an upstream-range hint is a false
-/// positive. Reads `/usr/share/doc/<pkg>/changelog.*` locally (gzip via
-/// flate2's pure-Rust backend). Results are cached per (package, CVE).
+/// True when the distro changelog mentions this CVE. A mention can describe
+/// pending work, so callers must keep the version hint active. Reads
+/// `/usr/share/doc/<pkg>/changelog.*` locally and caches per (package, CVE).
 pub fn distro_changelog_mentions_cve(package: &str, cve: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -228,6 +227,19 @@ pub fn distro_changelog_mentions_cve(package: &str, cve: &str) -> bool {
         map.insert(key, hit);
     }
     hit
+}
+
+pub(crate) fn render_distro_hint(
+    product: &str,
+    version: &str,
+    hint: &CveHint,
+    mentioned: bool,
+) -> String {
+    let mut message = render_hint(product, version, hint);
+    if mentioned {
+        message.push_str("; local changelog mentions this CVE, fix status unverified");
+    }
+    message
 }
 
 /// Document directories that may carry the package's distro changelog.
@@ -307,7 +319,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn distro_changelog_detects_backported_cves() {
+    fn distro_changelog_detects_cve_mentions() {
         let dir = tempfile::tempdir().unwrap();
         let doc = dir.path().join("sudo");
         std::fs::create_dir_all(&doc).unwrap();
@@ -339,6 +351,23 @@ mod tests {
         // No changelog file at all → false (hint stays active).
         std::fs::remove_file(doc.join("changelog.Debian")).unwrap();
         assert!(!changelog_mentions_cve_in(&doc, "CVE-2025-32463"));
+    }
+
+    #[test]
+    fn pending_fix_in_changelog_retains_version_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let hint = &CVE_TABLE[0];
+        fs::write(
+            dir.path().join("changelog.Debian"),
+            format!("{}: tracked; fix pending.\n", hint.id),
+        )
+        .unwrap();
+        let mentioned = changelog_mentions_cve_in(dir.path(), hint.id);
+        assert!(mentioned);
+
+        let output = render_distro_hint("sudo", "1.8.27", hint, mentioned);
+        assert!(output.contains("hint only: verify the distro patch level"));
+        assert!(output.contains("fix status unverified"));
     }
 
     // Kernel hints were dropped in v0.2.3 (check removed with them —

@@ -17,10 +17,49 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::core::types::{AuditModule, AuditResult, Severity, SkipReason};
+use crate::core::types::{AuditError, AuditModule, AuditResult, Severity, SkipReason};
 use crate::core::utils;
 
 pub struct NetworkModule;
+
+#[derive(Default)]
+struct SocketTableCoverage {
+    completed: usize,
+    errors: Vec<AuditError>,
+}
+
+impl SocketTableCoverage {
+    fn read(paths: [&Path; 2], mut visit: impl FnMut(&str)) -> Self {
+        let mut coverage = Self::default();
+        for path in paths {
+            match utils::for_each_line(path, &mut visit) {
+                Ok(()) => coverage.completed += 1,
+                Err(err) => coverage.errors.push(err),
+            }
+        }
+        coverage
+    }
+
+    fn finish(&self, mut result: AuditResult, empty_message: &str) -> AuditResult {
+        if self.errors.is_empty() {
+            if result.findings.is_empty() {
+                result.push(empty_message.to_string());
+            }
+        } else if self.completed == 0 && result.findings.is_empty() {
+            let primary = self
+                .errors
+                .iter()
+                .find(|err| !matches!(err, AuditError::NotFound { .. }))
+                .unwrap_or(&self.errors[0]);
+            result.skip_reason = Some(primary.skip_reason());
+        } else {
+            for err in &self.errors {
+                result.push(format!("incomplete socket table coverage: {err}"));
+            }
+        }
+        result
+    }
+}
 
 /// Decoded local endpoint of a /proc/net/tcp row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,12 +211,22 @@ impl AuditModule for NetworkModule {
     }
 
     fn audit(&self) -> Vec<AuditResult> {
-        let (wildcard, local, specific) = self.collect_listeners();
+        let (wildcard, local, specific, coverage) =
+            self.collect_listeners([Path::new("/proc/net/tcp"), Path::new("/proc/net/tcp6")]);
         vec![
-            self.report_wildcard(wildcard),
-            self.report_local_only(local),
-            self.report_specific(specific),
-            self.report_udp_listeners(),
+            coverage.finish(
+                self.report_wildcard(wildcard),
+                "no wildcard-bound TCP listeners found",
+            ),
+            coverage.finish(
+                self.report_local_only(local),
+                "no loopback-only TCP listeners found",
+            ),
+            coverage.finish(
+                self.report_specific(specific),
+                "no specific-address TCP listeners found",
+            ),
+            self.report_udp_listeners([Path::new("/proc/net/udp"), Path::new("/proc/net/udp6")]),
             self.check_hosts(),
             self.check_resolv_conf(),
             self.check_sshd_config(),
@@ -195,32 +244,32 @@ impl NetworkModule {
     /// wildcard-bound, loopback-only, and specific-address listeners.
     /// A service bound to a LAN/WAN address (e.g. `10.0.0.5:3306`) is
     /// neither wildcard nor loopback — dropping it would hide it silently.
-    fn collect_listeners(&self) -> (Vec<Endpoint>, Vec<Endpoint>, Vec<Endpoint>) {
+    fn collect_listeners(
+        &self,
+        paths: [&Path; 2],
+    ) -> (Vec<Endpoint>, Vec<Endpoint>, Vec<Endpoint>, SocketTableCoverage) {
         let mut wildcard = Vec::new();
         let mut local = Vec::new();
         let mut specific = Vec::new();
-        for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let path = Path::new(file);
-            let _ = utils::for_each_line(path, |line| {
-                let Some(row) = parse_tcp_line(line) else {
-                    return; // header or malformed line
-                };
-                if row.state != "0A" {
-                    return; // not LISTEN
-                }
-                if row.local.wildcard {
-                    wildcard.push(row.local);
-                } else if row.local.loopback {
-                    local.push(row.local);
-                } else {
-                    specific.push(row.local);
-                }
-            });
-        }
+        let coverage = SocketTableCoverage::read(paths, |line| {
+            let Some(row) = parse_tcp_line(line) else {
+                return; // header or malformed line
+            };
+            if row.state != "0A" {
+                return; // not LISTEN
+            }
+            if row.local.wildcard {
+                wildcard.push(row.local);
+            } else if row.local.loopback {
+                local.push(row.local);
+            } else {
+                specific.push(row.local);
+            }
+        });
         wildcard.sort_by_key(|e| e.port);
         local.sort_by_key(|e| e.port);
         specific.sort_by_key(|e| e.port);
-        (wildcard, local, specific)
+        (wildcard, local, specific, coverage)
     }
 
     fn report_specific(&self, listeners: Vec<Endpoint>) -> AuditResult {
@@ -229,7 +278,6 @@ impl NetworkModule {
             "TCP listeners bound to specific addresses (not wildcard, not loopback)",
         );
         if listeners.is_empty() {
-            res.push("no specific-address TCP listeners found".to_string());
             return res;
         }
         let summary = listeners
@@ -251,7 +299,6 @@ impl NetworkModule {
             "TCP listeners bound to all interfaces (0.0.0.0 / ::)",
         );
         if listeners.is_empty() {
-            res.push("no wildcard-bound TCP listeners found".to_string());
             return res;
         }
         // Triage round 5 (P2-A, option b): the [Low] downgrade for
@@ -281,7 +328,6 @@ impl NetworkModule {
     fn report_local_only(&self, listeners: Vec<Endpoint>) -> AuditResult {
         let mut res = AuditResult::new("Network", "Local-only listeners (loopback)");
         if listeners.is_empty() {
-            res.push("no loopback-only TCP listeners found".to_string());
             return res;
         }
         let summary = listeners
@@ -400,39 +446,35 @@ impl NetworkModule {
 
     /// Wildcard-bound UDP endpoints (snmp, dns, tftp...). UDP has no listen
     /// backlog — every bound port is a reachable surface; aggregated Info.
-    fn report_udp_listeners(&self) -> AuditResult {
+    fn report_udp_listeners(&self, paths: [&Path; 2]) -> AuditResult {
         let mut res = AuditResult::new("Network", "UDP endpoints bound to all interfaces");
         let mut wildcard: Vec<Endpoint> = Vec::new();
-        for file in ["/proc/net/udp", "/proc/net/udp6"] {
-            let _ = utils::for_each_line(Path::new(file), |line| {
-                let mut fields = line.split_whitespace();
-                let _slot = fields.next();
-                let Some(local) = fields.next() else {
-                    return;
-                };
-                if let Some(endpoint) = parse_endpoint(local) {
-                    if endpoint.wildcard {
-                        wildcard.push(endpoint);
-                    }
+        let coverage = SocketTableCoverage::read(paths, |line| {
+            let mut fields = line.split_whitespace();
+            let _slot = fields.next();
+            let Some(local) = fields.next() else {
+                return;
+            };
+            if let Some(endpoint) = parse_endpoint(local) {
+                if endpoint.wildcard {
+                    wildcard.push(endpoint);
                 }
-            });
-        }
+            }
+        });
         wildcard.sort_by_key(|e| e.port);
         wildcard.dedup();
-        if wildcard.is_empty() {
-            res.push("no wildcard-bound UDP endpoints found".to_string());
-            return res;
+        if !wildcard.is_empty() {
+            let summary = wildcard
+                .iter()
+                .map(|e| format!("{}/udp ({})", e.port, service_name(e.port)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            res.push(format!(
+                "{} wildcard-bound UDP endpoint(s): {summary}",
+                wildcard.len()
+            ));
         }
-        let summary = wildcard
-            .iter()
-            .map(|e| format!("{}/udp ({})", e.port, service_name(e.port)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        res.push(format!(
-            "{} wildcard-bound UDP endpoint(s): {summary}",
-            wildcard.len()
-        ));
-        res
+        coverage.finish(res, "no wildcard-bound UDP endpoints found")
     }
 
     /// /etc/resolv.conf: resolver exposure and tamper-ability.
@@ -779,6 +821,58 @@ pub fn classify_nfs_export(line: &str) -> Option<(Severity, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_tcp_tables_skip_instead_of_claiming_no_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let tcp = dir.path().join("tcp");
+        let tcp6 = dir.path().join("tcp6");
+        let module = NetworkModule;
+        let (wildcard, _, _, coverage) = module.collect_listeners([&tcp, &tcp6]);
+        let result = coverage.finish(module.report_wildcard(wildcard), "none found");
+        assert!(result.skip_reason.is_some());
+        assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn incomplete_tcp_tables_preserve_findings_and_report_missing_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tcp = dir.path().join("tcp");
+        let tcp6 = dir.path().join("tcp6");
+        fs::write(&tcp, "0: 00000000:1F90 00000000:0000 0A\n").unwrap();
+        let module = NetworkModule;
+        let (wildcard, local, _, coverage) = module.collect_listeners([&tcp, &tcp6]);
+
+        let result = coverage.finish(module.report_wildcard(wildcard), "none found");
+        assert_eq!(result.severity, Severity::Medium);
+        assert!(result.findings.iter().any(|item| item.contains("8080/tcp")));
+        assert!(result.findings.iter().any(|item| item.contains("incomplete")));
+
+        let empty = coverage.finish(module.report_local_only(local), "none found");
+        assert!(empty.skip_reason.is_none());
+        assert_eq!(empty.findings.len(), 1);
+        assert!(empty.findings[0].contains("incomplete"));
+    }
+
+    #[test]
+    fn udp_reports_no_endpoints_only_after_both_tables_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let udp = dir.path().join("udp");
+        let udp6 = dir.path().join("udp6");
+        fs::write(&udp, "").unwrap();
+        fs::create_dir(&udp6).unwrap();
+        let module = NetworkModule;
+
+        let partial = module.report_udp_listeners([&udp, &udp6]);
+        assert_eq!(partial.findings.len(), 1);
+        assert!(partial.findings[0].contains("incomplete"));
+
+        fs::remove_dir(&udp6).unwrap();
+        fs::write(&udp6, "").unwrap();
+        let complete = module.report_udp_listeners([&udp, &udp6]);
+        assert!(complete.skip_reason.is_none());
+        assert_eq!(complete.findings, ["no wildcard-bound UDP endpoints found"]);
+    }
 
     #[test]
     fn sshd_hardening_directives_detected() {

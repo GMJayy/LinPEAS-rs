@@ -5,6 +5,15 @@ All notable changes to LinPEAS-rs are documented here. Format follows
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+
+- Preserve package-version CVE hints when a local changelog mentions a CVE without verifying the fix.
+- Report incomplete TCP and UDP socket-table reads while keeping any findings already collected.
+- Return errors encountered while reading files line by line.
+- Declare Rust 1.85 as the minimum supported compiler for the locked dependencies.
+
 ## [1.2.0] - 2026-12-14
 
 ### Added

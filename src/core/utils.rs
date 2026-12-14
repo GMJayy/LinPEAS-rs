@@ -210,9 +210,8 @@ pub fn dpkg_file_owners_from(info_dir: &Path) -> HashMap<String, String> {
 /// file size. Use for logs and anything potentially large; use [`read_small`]
 /// for tiny known-good configs.
 ///
-/// A read error *mid-file* is treated as end-of-data: partial content is
-/// more useful for an audit than aborting. Only the initial `open` failure
-/// is returned.
+/// Returns open and read errors. The visitor may already have received
+/// partial content when a read fails.
 pub fn for_each_line<F>(path: &Path, mut visit: F) -> Result<(), AuditError>
 where
     F: FnMut(&str),
@@ -226,10 +225,12 @@ where
     let mut buf = Vec::with_capacity(256);
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break, // partial read — degrade gracefully
+        if reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|err| AuditError::from_io(path, err))?
+            == 0
+        {
+            break;
         }
         if buf.last() == Some(&b'\n') {
             buf.pop();
@@ -697,6 +698,15 @@ mod tests {
         for_each_line(&path, |line| lines.push(line.to_string())).unwrap();
         assert_eq!(lines.len(), 3, "all lines visited despite invalid UTF-8: {lines:?}");
         assert!(lines[2].contains("PASS=xyz"), "{lines:?}");
+    }
+
+    #[test]
+    fn for_each_line_reports_read_errors_after_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = 0;
+        let result = for_each_line(dir.path(), |_| lines += 1);
+        assert!(matches!(result, Err(AuditError::Io { .. })));
+        assert_eq!(lines, 0);
     }
 
     #[test]
