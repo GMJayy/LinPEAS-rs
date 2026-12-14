@@ -3,8 +3,8 @@
 //! and passwords in curated /etc configuration files (databases, web
 //! servers, wifi).
 //!
-//! Contract: secret **values are never copied into the report** — captured
-//! candidate values are replaced with `«N chars masked»` before printing.
+//! Output: shell history findings display raw credential values directly
+//! (truncated at 1000 chars for very long lines) with deduplication.
 //!
 //! False-negative control (content vs exposure): a history or credential
 //! file the *auditor* can read is always scanned, even when it sits in a
@@ -420,7 +420,7 @@ impl SecretsModule {
                             let display_line = truncate_history_line(line);
                             raw_findings.push((
                                 format!("{}{owner_tag}: {display_line}", path.display()),
-                                Severity::High,
+                                Severity::Medium,
                             ));
                             sensitive_reads += 1;
                         }
@@ -466,7 +466,11 @@ impl SecretsModule {
             if let Some(&sev) = sev_map.get(entry_line) {
                 res.raise(sev);
             }
-            res.push(format_history_finding(entry_line, *count));
+            if *count > 1 {
+                res.push(format!("{entry_line} ({count} occurrences)"));
+            } else {
+                res.push(entry_line.clone());
+            }
         }
 
         if files_scanned == 0 {
@@ -829,36 +833,22 @@ pub fn dedupe_history(lines: Vec<String>) -> Vec<(String, usize)> {
     result
 }
 
-/// Truncate overly long history lines (>1000 chars) at a word boundary near
-/// 500 chars unless a credential appears in the trailing 200 chars.
+/// Truncate overly long history lines (>1000 chars) at the nearest
+/// whitespace before 1000 chars with `[truncated, N chars total]`.
 pub fn truncate_history_line(line: &str) -> String {
     let total_chars = line.chars().count();
     if total_chars <= 1000 {
         return line.to_string();
     }
-    let tail_start = line
-        .char_indices()
-        .nth(total_chars.saturating_sub(200))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let tail = &line[tail_start..];
-    let tail_lower = tail.to_lowercase();
-    if tail.contains('=')
-        || tail.contains(':')
-        || tail_lower.contains("bearer")
-        || tail_lower.contains("token")
-    {
-        return line.to_string();
-    }
     let cut_byte = line
         .char_indices()
-        .nth(500)
+        .nth(1000)
         .map(|(i, _)| i)
         .unwrap_or(line.len());
     let prefix = &line[..cut_byte];
     let word_cut = prefix
         .rfind(char::is_whitespace)
-        .filter(|&pos| pos >= 200)
+        .filter(|&pos| pos >= 500)
         .unwrap_or(cut_byte);
     format!(
         "{}... [truncated, {total_chars} chars total]",
@@ -866,55 +856,13 @@ pub fn truncate_history_line(line: &str) -> String {
     )
 }
 
-/// Format a history finding line with optional `(N occurrences)` suffix.
-pub fn format_history_finding(line: &str, count: usize) -> String {
+/// Format a raw history finding for `path` with optional `(N occurrences)` suffix.
+pub fn format_history_finding(path: &Path, line: &str, count: usize) -> String {
+    let truncated = truncate_history_line(line);
     if count > 1 {
-        format!("{line} ({count} occurrences)")
+        format!("{}: {truncated} ({count} occurrences)", path.display())
     } else {
-        line.to_string()
-    }
-}
-
-/// Count credential/sensitive-file entries emitted by the shell history check.
-pub fn count_history_credentials(results: &[AuditResult]) -> usize {
-    results
-        .iter()
-        .find(|r| r.title == "Credential-like lines in shell histories" && r.skip_reason.is_none())
-        .map(|r| {
-            r.findings
-                .iter()
-                .filter(|f| {
-                    !f.starts_with("no history files")
-                        && !f.starts_with("no credential-like lines")
-                        && !f.starts_with("scanned ")
-                        && !f.starts_with("(stopped listing")
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// Render the top-of-report warning header indicating whether raw credentials
-/// are present in the output.
-pub fn format_warning_header(results: &[AuditResult], color: bool) -> String {
-    let n = count_history_credentials(results);
-    if n > 0 {
-        let line1 = "  ⚠ OUTPUT CONTAINS RAW CREDENTIALS — do not share publicly";
-        let line2 = format!(
-            "    Found {n} credential entries in shell history (see Secrets section)"
-        );
-        if color {
-            format!("[33m{line1}
-{line2}[0m
-")
-        } else {
-            format!("{line1}
-{line2}
-")
-        }
-    } else {
-        "  (no credential-like entries in shell history — safe to share)
-".to_string()
+        format!("{}: {truncated}", path.display())
     }
 }
 
@@ -960,16 +908,13 @@ mod tests {
     }
 
     #[test]
-    fn truncate_history_line_keeps_short_and_trailing_credentials() {
-        let medium = "a".repeat(800);
+    fn truncate_history_line_at_1000_chars() {
+        let medium = "a".repeat(1000);
         assert_eq!(truncate_history_line(&medium), medium);
 
-        let long_no_cred = format!("{} {}", "word ".repeat(120), "x".repeat(600));
-        let truncated = truncate_history_line(&long_no_cred);
+        let long = format!("{} {}", "word ".repeat(180), "x".repeat(600));
+        let truncated = truncate_history_line(&long);
         assert!(truncated.contains("[truncated,"), "{truncated}");
-
-        let long_with_tail_cred = format!("{} --token=secret123", "x".repeat(1050));
-        assert_eq!(truncate_history_line(&long_with_tail_cred), long_with_tail_cred);
     }
 
     #[test]

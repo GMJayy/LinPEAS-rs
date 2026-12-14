@@ -1,5 +1,4 @@
-//! Shared single source of truth for credential key classification across
-//! both redaction (`core::redaction`) and secret detection (`modules::secrets`).
+//! Shared single source of truth for credential key classification in `modules::secrets`.
 
 pub const NON_CREDENTIAL_KEYS: &[&str] = &[
     "max_tokens",
