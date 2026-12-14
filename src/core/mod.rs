@@ -20,5 +20,6 @@ pub mod mounts;
 pub mod reachability;
 pub mod redaction;
 pub mod scoring;
+pub mod sensitive_keys;
 pub mod types;
 pub mod utils;

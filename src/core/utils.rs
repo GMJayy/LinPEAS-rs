@@ -431,14 +431,34 @@ pub const DANGEROUS_CAP_BITS: &[u32] = &[
 /// or the xattr cannot be inspected (never surfaces an error — absence is
 /// the overwhelmingly common case).
 pub fn file_capabilities(path: &Path) -> Option<(u64, u64)> {
-    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let name = CString::new("security.capability").ok()?;
+    const XATTR_NAME: &[u8] = b"security.capability\0";
+    let bytes = path.as_os_str().as_bytes();
     let mut buf = [0u8; 28];
 
-    // SAFETY: both C strings outlive the call; `buf` is writable for the
-    // stated length. Errors (ENODATA etc.) are reported as n < 0.
-    let n = unsafe {
-        libc::lgetxattr(cpath.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+    let n = if bytes.len() < 512 && !bytes.contains(&0) {
+        let mut stack_path = [0u8; 512];
+        stack_path[..bytes.len()].copy_from_slice(bytes);
+        stack_path[bytes.len()] = 0;
+        // SAFETY: both NUL-terminated byte buffers live on the stack across the
+        // syscall; `buf` is writable for `buf.len()` bytes.
+        unsafe {
+            libc::lgetxattr(
+                stack_path.as_ptr().cast(),
+                XATTR_NAME.as_ptr().cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        }
+    } else {
+        let cpath = CString::new(bytes).ok()?;
+        unsafe {
+            libc::lgetxattr(
+                cpath.as_ptr(),
+                XATTR_NAME.as_ptr().cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        }
     };
     if n <= 0 {
         return None;

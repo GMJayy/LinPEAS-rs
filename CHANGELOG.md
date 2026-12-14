@@ -5,6 +5,20 @@ All notable changes to LinPEAS-rs are documented here. Format follows
 Starting with 1.0.0, MAJOR.MINOR.PATCH: MINOR bumps add checks or change
 severity calibration, PATCH bumps fix precision without changing claims.
 
+## [1.0.6] - 2026-12-14
+
+### Fixed
+- `/etc/apparmor.d/*` (and `/etc/selinux/`, `/usr/share/doc/`, `/usr/share/man/`, `/usr/lib/`, `/usr/share/applications/`) excluded from credential file detection (`is_excluded_from_credential_detection`) so AppArmor profiles such as `1password` are no longer falsely flagged as `[Medium]` credential files.
+- Shell history detector no longer flags `max_tokens`, `tokenizer`, `num_tokens`, etc. as credentials; redaction (`core::redaction`) and detection (`modules::secrets`) now share `core::sensitive_keys::is_credential_key()` as single source of truth.
+- Shell history: local read operations (`cat`, `head`, `tail`, `less`, `more`, `grep`, `rg` on non-sensitive files such as `/etc/passwd`) are classified as `LocalRead` and suppressed from `[Medium]` findings while sensitive targets (`/etc/shadow`, `~/.ssh/id_*`, `~/.aws/credentials`, etc.) remain flagged.
+- Shell history: identical findings are deduplicated with `(N occurrences)` count.
+
+### Performance
+- Eliminated ~138k heap `CString` allocations during file-capabilities scanning by using a stack buffer in `utils::file_capabilities`.
+- Reduced mutex/condvar contention in `walk_parallel` via per-worker local directory continuation and overlapped secondary `WalkDir` checks (`check_writable_service_files`, `check_backup_files`, `check_interesting_files`, `check_recent_etc`) via `std::thread::scope`.
+- Reused `cve::dpkg_versions()` (`OnceLock`) in `software::check_packages` so `/var/lib/dpkg/status` is parsed once.
+- Added `--profile` CLI flag for per-module timing diagnostics.
+
 ## [1.0.1] - 2026-12-13
 
 ### Fixed

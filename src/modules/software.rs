@@ -60,6 +60,7 @@ const INTERESTING_TOOLS: &[&str] = &[
 /// with `Status: deinstall ok config-files` (removed, not yet purged) are
 /// NOT installed — counting them inflated the total and listed tools whose
 /// binaries are gone (same rule `cve::dpkg_versions_from` applies).
+#[allow(dead_code)]
 fn count_dpkg_packages() -> Result<(usize, BTreeSet<String>), crate::core::types::AuditError> {
     let mut count = 0usize;
     let mut names = BTreeSet::new();
@@ -108,12 +109,14 @@ impl SoftwareModule {
     fn check_packages(&self) -> AuditResult {
         let mut res = AuditResult::new("Software", "Installed packages");
 
-        // Debian/Ubuntu/Kali family.
-        if let Ok((count, names)) = count_dpkg_packages() {
+        // Debian/Ubuntu/Kali family (shared OnceLock cache with check_package_cves).
+        let dpkg_db = cve::dpkg_versions();
+        if !dpkg_db.is_empty() {
+            let count = dpkg_db.len();
             res.push(format!("{count} packages installed (dpkg status database)"));
             let interesting: Vec<&str> = INTERESTING_TOOLS
                 .iter()
-                .filter(|tool| names.contains(**tool))
+                .filter(|tool| dpkg_db.contains_key(**tool))
                 .copied()
                 .collect();
             if !interesting.is_empty() {

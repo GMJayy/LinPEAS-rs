@@ -21,6 +21,7 @@
 //!   space-separated non-env forms (`password policy …`) stay untouched.
 
 use crate::core::entropy;
+use crate::core::sensitive_keys;
 
 /// Keys whose value is credential material (word-boundary matched, lower
 /// case). The key itself is never printed masked — only its value.
@@ -160,10 +161,12 @@ pub fn key_is_credential(raw: &str) -> bool {
     if key.is_empty() {
         return false;
     }
-    if SAFE_KEYS.contains(&key.as_str()) {
+    if SAFE_KEYS.contains(&key.as_str())
+        || sensitive_keys::NON_CREDENTIAL_KEYS.contains(&key.as_str())
+    {
         return false;
     }
-    if CRED_KEYS.contains(&key.as_str()) {
+    if sensitive_keys::is_credential_key(&key) || CRED_KEYS.contains(&key.as_str()) {
         return true;
     }
     if key.split(['_', '-', '.']).any(|word| CRED_KEYS.contains(&word)) {

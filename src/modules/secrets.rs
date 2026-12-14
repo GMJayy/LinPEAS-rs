@@ -23,13 +23,14 @@
 //!   ignored;
 //! - every negative claim carries its coverage counters.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
 use crate::core::entropy;
+use crate::core::sensitive_keys;
 use crate::core::redaction::{capture_candidate, mask_line};
 use crate::core::reachability::{render_evidence, Reach, ReachabilityCache};
 use crate::core::types::{AuditModule, AuditResult, Severity};
@@ -71,6 +72,7 @@ const HISTORY_FILES: &[&str] = &[
 ];
 
 /// Marker substrings that indicate a history line contains secret material.
+#[allow(dead_code)]
 const HISTORY_MARKERS: &[&str] = &[
     "pass",
     "secret",
@@ -376,17 +378,15 @@ impl SecretsModule {
 
     fn check_shell_histories(&self, entries: &[PasswdEntry]) -> AuditResult {
         let mut res = AuditResult::new("Secrets", "Credential-like lines in shell histories");
-        let mut listed = 0usize;
         let mut files_scanned = 0usize;
         let mut lines_scanned = 0usize;
         let mut high = 0usize;
         let mut low = 0usize;
         let mut noise = 0usize;
+        let mut local_reads = 0usize;
+        let mut raw_findings: Vec<(String, Severity)> = Vec::new();
 
         // Content findings: scan every history file the auditor can READ.
-        // No reachability gate here — the gate is for exposure claims, and
-        // suppressing the auditor's own readable history created a false
-        // "no credential-like lines" assertion in earlier builds.
         for entry in entries.iter().filter(|e| utils::has_login_shell(&e.shell)) {
             for history in HISTORY_FILES {
                 let path = Path::new(&entry.home).join(history);
@@ -401,9 +401,6 @@ impl SecretsModule {
                 // zsh history lines carry a ": <ts>:<n>;" prefix.
                 if utils::for_each_line(&path, |line| {
                     lines_scanned += 1;
-                    if listed >= MAX_LISTED {
-                        return;
-                    }
                     let mut line = line.trim();
                     if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                         return;
@@ -413,46 +410,58 @@ impl SecretsModule {
                             line = rest[pos + 1..].trim_start();
                         }
                     }
-                    let lower = line.to_lowercase();
-                    if !HISTORY_MARKERS.iter().any(|marker| lower.contains(marker)) {
-                        return;
-                    }
-                    let candidate = capture_candidate(line).map(|(s, e)| line[s..e].to_string());
-                    if candidate.as_deref().map_or(false, looks_like_filename) {
-                        noise += 1;
-                        return;
-                    }
-                    let masked = mask_line(line);
-                    // Entropy on the captured VALUE decides confidence.
-                    let high_confidence = candidate
-                        .as_deref()
-                        .filter(|value| entropy::looks_like_secret(value))
-                        .map(|value| value.chars().count());
-                    match high_confidence {
-                        Some(n) => {
-                            res.push(format!(
-                                "{}{owner_tag}: {masked} [value: {n} chars, high-entropy — masked]",
-                                path.display()
+                    match classify_history_line(line) {
+                        HistoryLineKind::Irrelevant => return,
+                        HistoryLineKind::LocalRead => {
+                            local_reads += 1;
+                            return;
+                        }
+                        HistoryLineKind::SensitiveFileRead => {
+                            let masked = mask_line(line);
+                            raw_findings.push((
+                                format!("{}{owner_tag}: {masked}", path.display()),
+                                Severity::Medium,
                             ));
-                            res.raise(Severity::Medium);
                             high += 1;
                         }
-                        None => {
-                            // No captured value — the marker matched a bare
-                            // word. `cat credential.txt` / `nano
-                            // credentials.txt` / `rm secrets_found.txt` name
-                            // a FILE, they do not contain a credential.
-                            let last = line.split_whitespace().next_back().unwrap_or("");
-                            if looks_like_filename(last) || looks_like_filename(line) {
+                        HistoryLineKind::CredentialLeak => {
+                            let candidate =
+                                capture_candidate(line).map(|(s, e)| line[s..e].to_string());
+                            if candidate.as_deref().map_or(false, looks_like_filename) {
                                 noise += 1;
                                 return;
                             }
-                            res.push(format!("{}{owner_tag}: {masked}", path.display()));
-                            res.raise(Severity::Low);
-                            low += 1;
+                            let masked = mask_line(line);
+                            let high_confidence = candidate
+                                .as_deref()
+                                .filter(|value| entropy::looks_like_secret(value))
+                                .map(|value| value.chars().count());
+                            match high_confidence {
+                                Some(n) => {
+                                    raw_findings.push((
+                                        format!(
+                                            "{}{owner_tag}: {masked} [value: {n} chars, high-entropy — masked]",
+                                            path.display()
+                                        ),
+                                        Severity::Medium,
+                                    ));
+                                    high += 1;
+                                }
+                                None => {
+                                    let last = line.split_whitespace().next_back().unwrap_or("");
+                                    if looks_like_filename(last) || looks_like_filename(line) {
+                                        noise += 1;
+                                        return;
+                                    }
+                                    raw_findings.push((
+                                        format!("{}{owner_tag}: {masked}", path.display()),
+                                        Severity::Low,
+                                    ));
+                                    low += 1;
+                                }
+                            }
                         }
                     }
-                    listed += 1;
                 })
                 .is_ok()
                 {
@@ -461,20 +470,46 @@ impl SecretsModule {
             }
         }
 
+        // Deduplicate identical findings with occurrence count.
+        let mut sev_map: HashMap<String, Severity> = HashMap::new();
+        let mut raw_lines = Vec::with_capacity(raw_findings.len());
+        for (line, sev) in raw_findings {
+            sev_map
+                .entry(line.clone())
+                .and_modify(|s| {
+                    if sev > *s {
+                        *s = sev;
+                    }
+                })
+                .or_insert(sev);
+            raw_lines.push(line);
+        }
+        let deduped = dedupe_history(raw_lines);
+        for (line, count) in deduped.iter().take(MAX_LISTED) {
+            if let Some(&sev) = sev_map.get(line) {
+                res.raise(sev);
+            }
+            if *count > 1 {
+                res.push(format!("{line} ({count} occurrences)"));
+            } else {
+                res.push(line.clone());
+            }
+        }
+
         if files_scanned == 0 {
             res.push("no history files visible to the auditor".to_string());
-        } else if listed == 0 {
+        } else if deduped.is_empty() {
             res.push(format!(
                 "no credential-like lines in {files_scanned} history file(s) \
-                 ({lines_scanned} lines scanned)"
+                 ({lines_scanned} lines scanned, {local_reads} local read(s) suppressed)"
             ));
         } else {
             res.push(format!(
                 "scanned {files_scanned} history file(s), {lines_scanned} lines: \
                  {high} high-confidence, {low} contextual matches, \
-                 {noise} filename-only lines suppressed"
+                 {local_reads} local read(s) & {noise} filename-only lines suppressed"
             ));
-            if listed >= MAX_LISTED {
+            if deduped.len() > MAX_LISTED {
                 res.push(format!(
                     "(stopped listing at {MAX_LISTED} findings — inspect the files manually)"
                 ));
@@ -719,6 +754,106 @@ impl SecretsModule {
         }
         res
     }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryLineKind {
+    /// Actual credential leak (`curl Authorization`, `export PASSWORD=`, `wpscan --api-token`, `?token=`, JSON `api_key`).
+    CredentialLeak,
+    /// Reading an actually sensitive target (`/etc/shadow`, `~/.ssh/id_*`, `~/.aws/credentials`, etc.).
+    SensitiveFileRead,
+    /// Reading a non-sensitive local file (`cat /etc/passwd`, `cat credential.txt`).
+    LocalRead,
+    /// Unrelated command or non-credential key (`max_tokens`).
+    Irrelevant,
+}
+
+const SENSITIVE_TARGETS: &[&str] = &[
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/.ssh/id_rsa",
+    "/.ssh/id_ed25519",
+    "/.ssh/id_ecdsa",
+    "/.aws/credentials",
+    "/.kube/config",
+    "/.docker/config.json",
+    "/.config/gh/hosts.yml",
+    "/.netrc",
+    "/.pgpass",
+    "/.my.cnf",
+];
+
+const READ_COMMANDS: &[&str] = &["cat", "head", "tail", "less", "more", "grep", "rg"];
+
+/// Classify a shell history line by operation rather than raw substring match.
+pub fn classify_history_line(line: &str) -> HistoryLineKind {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return HistoryLineKind::Irrelevant;
+    }
+
+    // Priority 1: sensitive file read.
+    for target in SENSITIVE_TARGETS {
+        if trimmed.contains(target) {
+            return HistoryLineKind::SensitiveFileRead;
+        }
+    }
+
+    // Priority 2: explicit credential leak patterns + shared `is_credential_key` check.
+    let leak_patterns = [
+        "Authorization:",
+        "Bearer ",
+        "export PASSWORD",
+        "export API_KEY",
+        "export SECRET",
+        "--api-token",
+        "--password",
+        "--token",
+        "sshpass",
+        "curl -u",
+        "mysql -p",
+        "mysqldump -p",
+    ];
+    for pat in leak_patterns {
+        if trimmed.contains(pat) {
+            return HistoryLineKind::CredentialLeak;
+        }
+    }
+    if trimmed.contains("PASSWORD") && trimmed.contains("echo") {
+        return HistoryLineKind::CredentialLeak;
+    }
+
+    // Token-level key=value / key: value / ?key=value check via shared `sensitive_keys`.
+    for tok in trimmed.split_whitespace() {
+        if let Some((k, _)) = tok.split_once('=').or_else(|| tok.split_once(':')) {
+            let param = k.rsplit(['/', '?', '&', ';', ',']).next().unwrap_or(k);
+            if sensitive_keys::is_credential_key(param) {
+                return HistoryLineKind::CredentialLeak;
+            }
+        } else if tok.starts_with("--") && sensitive_keys::is_credential_key(tok) {
+            return HistoryLineKind::CredentialLeak;
+        }
+    }
+
+    // Priority 3: local read command on a non-sensitive file.
+    let first_word = trimmed.split_whitespace().next().unwrap_or("");
+    if READ_COMMANDS.contains(&first_word) {
+        return HistoryLineKind::LocalRead;
+    }
+
+    HistoryLineKind::Irrelevant
+}
+
+/// Deduplicate identical history lines with occurrence counts, sorted deterministically.
+pub fn dedupe_history(lines: Vec<String>) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    let mut result: Vec<_> = counts.into_iter().collect();
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    result
 }
 
 #[cfg(test)]

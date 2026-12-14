@@ -463,15 +463,19 @@ fn walk_parallel(root: &Path) -> (Vec<FileHit>, Vec<WwDir>, usize) {
             let cv = Arc::clone(&cv);
             std::thread::spawn(move || {
                 let mut hits = Vec::new();
+                let mut local_dir: Option<PathBuf> = None;
                 loop {
-                    let dir = {
-                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        while st.queue.is_empty() && st.pending > 0 {
-                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                        }
-                        match st.queue.pop_front() {
-                            Some(dir) => dir,
-                            None => break, // queue empty and pending 0 - done
+                    let dir = match local_dir.take() {
+                        Some(d) => d,
+                        None => {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.queue.is_empty() && st.pending > 0 {
+                                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            match st.queue.pop_front() {
+                                Some(dir) => dir,
+                                None => break, // queue empty and pending 0 - done
+                            }
                         }
                     };
                     let mut new_dirs = Vec::new();
@@ -495,15 +499,27 @@ fn walk_parallel(root: &Path) -> (Vec<FileHit>, Vec<WwDir>, usize) {
                             }
                         }
                     }
-                    let added = new_dirs.len();
-                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending -= 1;
-                    st.pending += added;
-                    st.queue.extend(new_dirs);
-                    if (st.queue.is_empty() && st.pending == 0) || added > 1 {
-                        cv.notify_all();
-                    } else if added == 1 {
-                        cv.notify_one();
+                    // Keep one subdirectory locally to avoid mutex/condvar round-trips;
+                    // push any additional subdirectories for idle workers.
+                    if let Some(next) = new_dirs.pop() {
+                        local_dir = Some(next);
+                        if !new_dirs.is_empty() {
+                            let added = new_dirs.len();
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.pending += added;
+                            st.queue.extend(new_dirs);
+                            if added > 1 {
+                                cv.notify_all();
+                            } else {
+                                cv.notify_one();
+                            }
+                        }
+                    } else {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pending -= 1;
+                        if st.queue.is_empty() && st.pending == 0 {
+                            cv.notify_all();
+                        }
                     }
                 }
                 hits
@@ -538,7 +554,22 @@ impl AuditModule for SuidSgidScanner {
         // its own read_dir, so stat latency (the dominant cost on VM and
         // overlay filesystems) spreads across cores. The old walkdir +
         // par_bridge serialised the directory descent itself.
-        let (mut files, mut ww_dirs, exec_scanned) = walk_parallel(Path::new("/"));
+        // Run secondary directory-tree checks concurrently with the full
+        // `/` walk so they overlap with walk_parallel rather than adding tail latency.
+        let ((mut files, mut ww_dirs, exec_scanned), sec_results) = std::thread::scope(|s| {
+            let h_svc = s.spawn(|| self.check_writable_service_files());
+            let h_bak = s.spawn(|| self.check_backup_files());
+            let h_int = s.spawn(|| self.check_interesting_files());
+            let h_etc = s.spawn(|| self.check_recent_etc());
+            let walk = walk_parallel(Path::new("/"));
+            let sec = (
+                h_svc.join().unwrap_or_else(|_| self.check_writable_service_files()),
+                h_bak.join().unwrap_or_else(|_| self.check_backup_files()),
+                h_int.join().unwrap_or_else(|_| self.check_interesting_files()),
+                h_etc.join().unwrap_or_else(|_| self.check_recent_etc()),
+            );
+            (walk, sec)
+        });
         files.sort_by(|a, b| a.path.cmp(&b.path));
         ww_dirs.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -580,10 +611,10 @@ impl AuditModule for SuidSgidScanner {
             self.report_fstab(),
             self.check_etc_write_access(),
             self.check_ld_so_preload(),
-            self.check_writable_service_files(),
-            self.check_backup_files(),
-            self.check_interesting_files(),
-            self.check_recent_etc(),
+            sec_results.0,
+            sec_results.1,
+            sec_results.2,
+            sec_results.3,
             self.check_mounts_overview(),
         ]
     }
@@ -1424,7 +1455,9 @@ impl SuidSgidScanner {
                     continue;
                 }
                 let path_str = entry.path().to_string_lossy();
-                if NOISE_DIRS.iter().any(|dir| path_str.starts_with(*dir)) {
+                if NOISE_DIRS.iter().any(|dir| path_str.starts_with(*dir))
+                    || is_excluded_from_credential_detection(entry.path())
+                {
                     continue;
                 }
                 let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) else {
@@ -1654,6 +1687,23 @@ fn fstab_line_finding(line: &str) -> Option<(Severity, String)> {
         ));
     }
     None
+}
+
+const CREDENTIAL_PATH_EXCLUSIONS: &[&str] = &[
+    "/etc/apparmor.d/",
+    "/etc/selinux/",
+    "/usr/share/doc/",
+    "/usr/share/man/",
+    "/usr/lib/",
+    "/usr/share/applications/",
+];
+
+/// Returns `true` when `path` sits in a non-credential system tree (such as
+/// AppArmor/SELinux policy directories or documentation) where filenames like
+/// `1password` are application profiles, not secrets.
+pub fn is_excluded_from_credential_detection(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    CREDENTIAL_PATH_EXCLUSIONS.iter().any(|p| s.starts_with(p))
 }
 
 /// Extract absolute file paths referenced by `ExecStart`, `ExecStartPre`,
