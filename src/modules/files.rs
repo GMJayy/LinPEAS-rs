@@ -1332,8 +1332,17 @@ impl SuidSgidScanner {
             "common-auth",
             "credentials.conf",
         ];
-        /// Standard subtrees where the marker names are system files.
-        const NOISE_DIRS: &[&str] = &["/etc/pam.d", "/etc/security"];
+        /// Standard subtrees where credential-shaped names are system or
+        /// package state, not findings (v1.0.2 path exclusion — external
+        /// review FP class: rotated account backups, package-manager state
+        /// and caches).
+        const NOISE_DIRS: &[&str] = &[
+            "/etc/pam.d",
+            "/etc/security",
+            "/var/backups",
+            "/var/lib",
+            "/var/cache",
+        ];
 
         let roots: [(PathBuf, usize); 5] = [
             (PathBuf::from("/etc"), 2usize),
@@ -1345,6 +1354,7 @@ impl SuidSgidScanner {
         let mut scanned = 0usize;
         let mut listed = 0usize;
         let mut hidden = 0usize;
+        let mut excluded = 0usize;
         let mut escalated = false;
 
         for (root, depth) in &roots {
@@ -1361,10 +1371,6 @@ impl SuidSgidScanner {
                 if !lmeta.is_file() {
                     continue;
                 }
-                let path_str = entry.path().to_string_lossy();
-                if NOISE_DIRS.iter().any(|dir| path_str.starts_with(*dir)) {
-                    continue;
-                }
                 let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
@@ -1373,6 +1379,13 @@ impl SuidSgidScanner {
                     continue;
                 }
                 if !NAME_MARKERS.iter().any(|m| lower.contains(m)) {
+                    continue;
+                }
+                let path_str = entry.path().to_string_lossy();
+                if NOISE_DIRS.iter().any(|dir| path_str.starts_with(*dir)) {
+                    // Marker match inside a standard system subtree —
+                    // counted so the negative claim keeps its coverage.
+                    excluded += 1;
                     continue;
                 }
                 if NOISE_EXTENSIONS
@@ -1404,6 +1417,11 @@ impl SuidSgidScanner {
             res.push("no credential-shaped file names outside homes".to_string());
         } else if hidden > 0 {
             res.push(format!("({hidden} more truncated)"));
+        }
+        if excluded > 0 {
+            res.push(format!(
+                "(excluded {excluded} standard-system-path matches — rotated backups, package state)"
+            ));
         }
         if escalated {
             res.title = "Interesting credential file names (non-empty)".to_string();
@@ -1711,7 +1729,7 @@ mod tests {
         assert_eq!(sflags(&pf), sflags(&sf), "classification flags differ");
         let pww: Vec<_> = pw.iter().map(|d| d.path.clone()).collect();
         let sww: Vec<_> = sw.iter().map(|d| d.path.clone()).collect();
-        assert_eq!(pww.len(), sww.len(), "ww dirs differ: {pww:?} vs {sww:?}");
+        assert_eq!(pww.len(), sww.len(), "ww dirs differ: {pww:?} vs {sww:?");
         assert_eq!(pe, se, "executable coverage differs");
         // The fixture must actually exercise the interesting classes.
         assert!(sflags(&sf).iter().any(|(suid, _, _)| *suid));
