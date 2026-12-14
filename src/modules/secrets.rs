@@ -866,7 +866,30 @@ fn split_tokens_with_offsets(line: &str) -> Vec<(&str, usize, usize)> {
 }
 
 fn clean_cred_token(raw: &str) -> &str {
-    raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | ']' | '\\'))
+    let mut s = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '\\'));
+    loop {
+        let prev = s;
+        if let Some(rest) = s.strip_suffix(')') {
+            if !rest.contains('(') {
+                s = rest;
+            }
+        }
+        if let Some(rest) = s.strip_suffix('}') {
+            if !rest.contains('{') {
+                s = rest;
+            }
+        }
+        if let Some(rest) = s.strip_suffix(']') {
+            if !rest.contains('[') {
+                s = rest;
+            }
+        }
+        s = s.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+        if s == prev {
+            break;
+        }
+    }
+    s
 }
 
 /// Extract `(cleaned_value, end_byte_offset)` pairs for credential values in a history line.
@@ -1023,7 +1046,7 @@ pub fn truncate_history_line(line: &str) -> String {
     let min_chars = if classify_history_line(line) == HistoryLineKind::CredentialLeak {
         extract_credential_values(line)
             .into_iter()
-            .map(|(_, end_byte)| line[..end_byte].chars().count().saturating_add(50))
+            .map(|(_, end_byte)| line[..end_byte].chars().count().saturating_add(51))
             .max()
             .unwrap_or(1000)
     } else {
