@@ -11,12 +11,16 @@ on:
       - "**.md"
       - "LICENSE"
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   test:
-    name: Test and build
+    name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,14 +28,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
 
-      - name: Test
-        run: cargo test --release --locked
+      - name: Run tests
+        run: cargo test --locked
 
-      - name: Build glibc
-        run: cargo build --release --locked
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: glibc
+            target: x86_64-unknown-linux-gnu
+          - name: musl
+            target: x86_64-unknown-linux-musl
+    env:
+      # Override heavy release LTO only in CI for fast feedback;
+      # official Release workflow still uses full fat LTO from Cargo.toml.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Build musl
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --release --locked --target x86_64-unknown-linux-musl
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.name }}
+
+      - name: Build ${{ matrix.name }}
+        run: cargo build --release --locked --target ${{ matrix.target }}

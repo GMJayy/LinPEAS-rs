@@ -4,13 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.2)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build release artifacts
+  test:
+    name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,37 +24,107 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-test
 
-      - name: Test
-        run: cargo test --release --locked
+      - name: Run tests
+        run: cargo test --locked
 
-      - name: Build glibc and musl in Debian bullseye
-        env:
-          CARGO_TARGET_DIR: /src/target-dist
+  build-glibc:
+    name: Build glibc (Debian bullseye)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target-dist/
+          key: ${{ runner.os }}-release-glibc-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-glibc-
+
+      - name: Build glibc binary in Debian bullseye
         run: |
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" target-dist
           docker run --rm \
+            -u "$(id -u):$(id -g)" \
             -v "$PWD":/src \
+            -v "$HOME/.cargo":/cargo \
             -w /src \
-            -e CARGO_TARGET_DIR \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/src/target-dist \
             rust:bullseye \
-            bash -euc '
-              git config --global --add safe.directory /src
-              rustup target add x86_64-unknown-linux-musl
-              cargo build --release --locked --target x86_64-unknown-linux-gnu
-              cargo build --release --locked --target x86_64-unknown-linux-musl
-            '
-
-      - name: Package artifacts
-        run: |
+            cargo build --release --locked --target x86_64-unknown-linux-gnu
           mkdir -p dist
           cp target-dist/x86_64-unknown-linux-gnu/release/linpeas-rs dist/linpeas-rs-linux-amd64-glibc
-          cp target-dist/x86_64-unknown-linux-musl/release/linpeas-rs dist/linpeas-rs-linux-amd64-musl
+          chmod +x dist/linpeas-rs-linux-amd64-glibc
+
+      - name: Upload glibc artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linpeas-rs-linux-amd64-glibc
+          path: dist/linpeas-rs-linux-amd64-glibc
+          if-no-files-found: error
+
+  build-musl:
+    name: Build musl (static)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl
+
+      - name: Build musl binary
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/linpeas-rs dist/linpeas-rs-linux-amd64-musl
+          chmod +x dist/linpeas-rs-linux-amd64-musl
+
+      - name: Upload musl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linpeas-rs-linux-amd64-musl
+          path: dist/linpeas-rs-linux-amd64-musl
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, build-glibc, build-musl]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
           chmod +x dist/linpeas-rs-linux-amd64-glibc dist/linpeas-rs-linux-amd64-musl
           (cd dist && sha256sum linpeas-rs-linux-amd64-glibc linpeas-rs-linux-amd64-musl > SHA256SUMS)
-          ls -l dist
+          ls -lh dist
 
-      - name: Create GitHub release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            dist/linpeas-rs-linux-amd64-glibc
+            dist/linpeas-rs-linux-amd64-musl
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
           generate_release_notes: true
